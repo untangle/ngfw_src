@@ -1287,7 +1287,7 @@ Ext.define('Ung.util.Util', {
      * This method finds if any conflict is present in currentIp 
      * with all the existing Ip addresses and returns true or error msg
     */
-    findIpPoolConflict:function(currentIpAddress, ipAddressPool, context, currentIpDirtyCheck){
+    findIpPoolConflict:function(currentIpAddress, ipAddressPool, context, currentIpDirtyCheck, skipNetworkAvailability){
         try{
             var currentFieldIp = currentIpAddress,
                 localNetworkStore = ipAddressPool,
@@ -1320,6 +1320,7 @@ Ext.define('Ung.util.Util', {
             // Local Network Address : Address should not be conflicts with existing address present in list and with Peer IP Address.        
             // Added additional check  (context.xtype === "textarea" ) to verify import, remote networks field 
             if((context.dirty && context.ui === "default") || context.xtype === "textarea" ) {
+                if (skipNetworkAvailability) return true;
                 var ntwkSpace=null;
                 if(currentIpDirtyCheck){
                     ntwkSpace = rpc.UvmContext.netspaceManager().isNetworkAvailable('wireguard-vpn', currentFieldIp.trim());   

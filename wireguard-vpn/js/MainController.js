@@ -428,6 +428,125 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
         return Util.getUnusedPoolAddr(addressPool, store, 'peerAddress');
     },
 
+    remoteNetworksChange: function(field, value) {
+        var editor = field.up('unwireguardvpntunnelrecordeditor');
+        if (editor) {
+            this.validateRemoteNetworks(editor, value, false);
+        }
+    },
+
+    validateRemoteNetworks: function(editor, value, showLoader) {
+        if (!editor || Util.isDestroyed(editor)) {
+            return;
+        }
+
+        var me = this,
+            networkText = value == null ? '' : String(value),
+            currentCheck = editor.remoteNetworkAvailability;
+
+        if (currentCheck && currentCheck.value === networkText) {
+            return;
+        }
+
+        var requestId = (editor.remoteNetworkRequestId || 0) + 1,
+            networks = networkText.split(/\r?\n/).map(function(network) {
+                return network.trim();
+            }).filter(function(network) {
+                return network.length > 0;
+            });
+
+        editor.remoteNetworkRequestId = requestId;
+        editor.remoteNetworkAvailability = {
+            value: networkText,
+            pending: networks.length > 0,
+            conflict: false
+        };
+
+        var isValidNetworkList = networkText.trim().length === 0 ||
+            Ext.form.field.VTypes.cidrBlockArea(networkText);
+        if (!isValidNetworkList || networks.length === 0) {
+            me.completeRemoteNetworksCheck(editor, requestId, false);
+            return;
+        }
+
+        if (showLoader) {
+            editor.remoteNetworkAvailabilityLoader = true;
+            var remoteNetworksField = editor.down('#remoteNetworks');
+            if (remoteNetworksField) {
+                remoteNetworksField.setLoading('Checking address pool conflicts...'.t());
+            }
+        }
+
+        // Start the RPCs asynchronously in parallel so the editor renders while
+        // the browser waits for every remote network check to finish.
+        var results = new Array(networks.length),
+            remaining = networks.length,
+            requests = new Ext.Deferred();
+
+        function finishRequest(index, conflict) {
+            results[index] = conflict;
+            remaining--;
+            if (remaining === 0) {
+                requests.resolve(results);
+            }
+        }
+
+        networks.forEach(function(network, index) {
+            try {
+                Rpc.asyncData(
+                    'rpc.UvmContext.netspaceManager().isNetworkAvailable',
+                    'wireguard-vpn', network
+                ).then(function(networkSpace) {
+                    finishRequest(index, !!networkSpace);
+                }, function(error) {
+                    // Match the previous validator behavior: report the RPC error,
+                    // but don't turn an unavailable check into an address conflict.
+                    console.log(error);
+                    finishRequest(index, false);
+                });
+            } catch (error) {
+                console.log(error);
+                finishRequest(index, false);
+            }
+        });
+
+        requests.promise.then(function(results) {
+            var conflict = false;
+            for (var i = 0; i < results.length; i++) {
+                if (results[i]) {
+                    conflict = true;
+                    break;
+                }
+            }
+            me.completeRemoteNetworksCheck(editor, requestId, conflict);
+        });
+    },
+
+    completeRemoteNetworksCheck: function(editor, requestId, conflict) {
+        if (Util.isDestroyed(editor) || editor.remoteNetworkRequestId !== requestId) {
+            return;
+        }
+
+        editor.remoteNetworkAvailability.pending = false;
+        editor.remoteNetworkAvailability.conflict = conflict;
+
+        var field = editor.down('#remoteNetworks'),
+            form = editor.down('form');
+        if (field) {
+            field.validate();
+        }
+        if (form) {
+            form.isValid();
+        }
+
+        if (editor.remoteNetworkAvailabilityLoader) {
+            editor.remoteNetworkAvailabilityLoader = false;
+            if (field) {
+                field.setLoading(false);
+            }
+        }
+    },
+
     // Override onAfterRender so we can prepopulate the peerAddress field with the next
     // available address from the wireguard tunnel address pool.  We loop through the
     // existing tunnels to make sure we select an address that isn't already used.  After
@@ -437,7 +556,17 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
             grid = this.mainGrid, vm = this.getViewModel(),
             record = vm.get('record');
 
+        // Start remote network conflict checks before the base editor validates its
+        // fields. The validator reads this async result instead of making blocking RPCs.
+        me.validateRemoteNetworks(view, record.get('networks'), true);
         this.callParent([view]);
+
+        // The Remote Networks field is added by the base controller. Mask only
+        // that field so Cancel and the other editor controls remain usable.
+        var remoteNetworksField = view.down('#remoteNetworks');
+        if (view.remoteNetworkAvailabilityLoader && remoteNetworksField) {
+            remoteNetworksField.setLoading('Checking address pool conflicts...'.t());
+        }
 
         // Set routed networks from the profiles selected for a tunnel dynamically
         var rnProfileList;

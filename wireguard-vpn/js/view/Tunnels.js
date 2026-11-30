@@ -237,6 +237,7 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.TunnelsGrid', {
         }
     }, {
         xtype: 'textarea',
+        itemId: 'remoteNetworks',
         fieldLabel: 'Remote Networks'.t(),
         vtype: 'cidrBlockArea',
         allowBlank: true,
@@ -244,6 +245,9 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.TunnelsGrid', {
         height: 50,
         bind: {
             value: '{record.networks}'
+        },
+        listeners: {
+            change: 'remoteNetworksChange'
         },
         validator: function(value, component) {
             try{
@@ -267,7 +271,20 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.TunnelsGrid', {
                     return remoteIpAddr.trim();
                 }) : [];
                 
-                return Util.findIpPoolConflict(peerNetworkIp, localNetworkStore, this, false);
+                var editor = this.up('unwireguardvpntunnelrecordeditor'),
+                    conflict = Util.findIpPoolConflict(peerNetworkIp, localNetworkStore, this, false, !!editor);
+
+                if (conflict !== true || !editor) {
+                    return conflict;
+                }
+
+                var availability = editor.remoteNetworkAvailability;
+                if (!availability || availability.value !== value || availability.pending) {
+                    editor.getController().validateRemoteNetworks(editor, value, false);
+                    return 'Checking address pool conflicts...'.t();
+                }
+
+                return availability.conflict ? 'Address pool conflict'.t() : true;
 
             } catch(err) {
                 console.log(err);
