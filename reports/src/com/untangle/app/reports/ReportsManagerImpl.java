@@ -458,8 +458,9 @@ public class ReportsManagerImpl implements ReportsManager
         if (!found)
             reportEntries.add( entry );
 
-        setReportEntries( reportEntries );
-        return;
+        ReportsSettings settings = app.getSettings();
+        settings.setReportEntries( new LinkedList<>(reportEntries) );
+        app.setSettings( settings, true );
     }
 
     /** 
@@ -501,7 +502,9 @@ public class ReportsManagerImpl implements ReportsManager
             throw new RuntimeException("Failed to remove report entry: " + uniqueId);
         }
 
-        setReportEntries( reportEntries );
+        ReportsSettings settings = app.getSettings();
+        settings.setReportEntries( new LinkedList<>(reportEntries) );
+        app.setSettings( settings, true );
         return;
     }
 
