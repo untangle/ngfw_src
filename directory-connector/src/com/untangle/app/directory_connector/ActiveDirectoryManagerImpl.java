@@ -66,7 +66,7 @@ public class ActiveDirectoryManagerImpl
 
         this.adAdapters.clear();
         for(ActiveDirectoryServer adsSettings : settings.getServers()){
-            this.adAdapters.add( new ActiveDirectoryLdapAdapter( adsSettings ) );
+            this.adAdapters.add( new ActiveDirectoryLdapAdapter( adsSettings, app == null ? null : app.ldapsPublicRoots() ) );
         }
     }
 
@@ -270,9 +270,19 @@ public class ActiveDirectoryManagerImpl
             userCount = tempAdAdapter.listAll().size();
             statusResult = userCount == 0 ? STATUS_RESULTS.WARN_QUERY_NO_USERS : STATUS_RESULTS.PASS;
         } catch (Exception e) {
+            if (testServerSettings != null && testServerSettings.getLDAPSecure() &&
+                LdapsValidationMode.PKI.name().equals(testServerSettings.getCertificateValidationMode()) &&
+                !LdapAdapter.ldapsValidationDisabled()) {
+                LdapsFailure failure = LdapsFailure.classify(e);
+                e = failure.namingException();
+                try { status.put("errorCode", "LDAPS_" + failure.code().name()); }
+                catch (Exception ignored) { }
+            }
             logger.warn("Active Directory Test Failure", e);
             try{
-                if(e.toString().contains("DSID-03100238")){
+                if(e instanceof javax.naming.AuthenticationException){
+                    statusResult = STATUS_RESULTS.AUTH_QUERY_FAIL;
+                }else if(e.toString().contains("DSID-03100238")){
                     statusResult = STATUS_RESULTS.FAIL_QUERY_NONE;
                 }else if(e.toString().contains("DSID-0310082F")){
                     statusResult = STATUS_RESULTS.FAIL_QUERY_REFERRAL;
@@ -293,7 +303,9 @@ public class ActiveDirectoryManagerImpl
                 status.put("searchBases", new JSONArray());
                 if(tempAdAdapter != null){
                     status.put("searchBases", tempAdAdapter.getSearchBases());
-                    status.put("groupCount", tempAdAdapter.listAllGroups(false).size());
+                    if (statusResult == STATUS_RESULTS.PASS || statusResult == STATUS_RESULTS.WARN_QUERY_NO_USERS) {
+                        status.put("groupCount", tempAdAdapter.listAllGroups(false).size());
+                    }
                 }
             }catch(Exception je){
                 logger.warn("Unable to set status:", je);
@@ -315,7 +327,13 @@ public class ActiveDirectoryManagerImpl
         throws ServiceUnavailableException
     {
         if (!candidate.getLDAPSecure() || LdapsValidationMode.PKI.name().equals(candidate.getCertificateValidationMode())) {
-            return new ActiveDirectoryLdapAdapter(candidate);
+            ActiveDirectoryLdapAdapter adapter = new ActiveDirectoryLdapAdapter(candidate, app == null ? null : app.ldapsPublicRoots());
+            ActiveDirectoryServer testSettings = adapter.getSettings();
+            if (testSettings.getLDAPSecure() && "".equals(testSettings.getSuperuserPass())) {
+                // Empty PKI editor input retains the encrypted password, as in legacy Test.
+                testSettings.setSuperuserPass(null);
+            }
+            return adapter;
         }
         if (LdapsValidationMode.LEGACY_INSECURE.name().equals(candidate.getCertificateValidationMode()) &&
             candidate.getRecordId() != null) {

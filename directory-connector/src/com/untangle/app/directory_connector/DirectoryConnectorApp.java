@@ -237,6 +237,9 @@ public class DirectoryConnectorApp extends AppBase implements com.untangle.uvm.a
         return status;
     }
 
+    /** @return The immutable public-root generation for internal adapter construction. */
+    LdapsPublicRootCatalog ldapsPublicRoots() { return publicRootCatalog; }
+
     /**
      * Set directory connector settings.
      *

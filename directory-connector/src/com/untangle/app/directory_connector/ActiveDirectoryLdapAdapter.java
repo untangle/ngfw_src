@@ -58,7 +58,19 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
      */
     public ActiveDirectoryLdapAdapter(ActiveDirectoryServer settings)
     {
-        this.settings = settings;
+        this(settings, null);
+    }
+
+    /**
+     * Construct an independent settings generation and its record-specific TLS policy.
+     *
+     * @param settings AD server settings.
+     * @param catalog Application public-root generation, optional for uploaded-only records.
+     */
+    ActiveDirectoryLdapAdapter(ActiveDirectoryServer settings, LdapsPublicRootCatalog catalog)
+    {
+        super(settings, catalog);
+        this.settings = org.apache.commons.lang3.SerializationUtils.clone(settings);
     }
 
     /**
