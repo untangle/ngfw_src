@@ -81,6 +81,27 @@ abstract class LdapAdapter
     private static boolean observedTrustAllOverride;
 
     private static final Logger logger = LogManager.getLogger(LdapAdapter.class);
+    private final LdapsConnectionPolicy ldapsPolicy;
+    private final LdapsFailure policyFailure;
+
+    /**
+     * Build one immutable policy per adapter, retaining setup failures until connection time.
+     * A bad PKI source must not prevent unrelated adapters or the explicit recovery flag from working.
+     *
+     * @param settings Adapter settings generation.
+     * @param catalog Application public-root snapshot, possibly unavailable.
+     */
+    protected LdapAdapter(ActiveDirectoryServer settings, LdapsPublicRootCatalog catalog)
+    {
+        LdapsConnectionPolicy policy = null;
+        LdapsFailure failure = null;
+        if (settings.getLDAPSecure() && LdapsValidationMode.PKI.name().equals(settings.getCertificateValidationMode())) {
+            try { policy = new LdapsConnectionPolicy(settings, catalog); }
+            catch (LdapsFailure e) { failure = e; }
+        }
+        ldapsPolicy = policy;
+        policyFailure = failure;
+    }
 
     /**
      * Check the support flag on LDAPS connections and status requests, logging observed transitions.
@@ -226,6 +247,7 @@ abstract class LdapAdapter
             Collections.sort(ret);
             return ret;
         }catch(NamingException ex) {
+            if (ex instanceof ServiceUnavailableException) throw (ServiceUnavailableException) ex;
             throw new ServiceUnavailableException(ex.getMessage());
         }
     }
@@ -546,6 +568,16 @@ abstract class LdapAdapter
      */
     protected final NamingException convertToServiceUnavailableException(NamingException ex)
     {
+        LdapsFailure bounded = ex.getRootCause() instanceof LdapsFailure ? (LdapsFailure) ex.getRootCause() : null;
+        if (bounded == null && getSettings().getLDAPSecure() &&
+            LdapsValidationMode.PKI.name().equals(getSettings().getCertificateValidationMode()) && !ldapsValidationDisabled()) {
+            bounded = LdapsFailure.classify(ex);
+        }
+        if (bounded != null) {
+            ServiceUnavailableException unavailable = new ServiceUnavailableException(bounded.getMessage());
+            unavailable.setRootCause(bounded);
+            return unavailable;
+        }
         if(ex instanceof CommunicationException) {
             return new ServiceUnavailableException("Communication Failure: " + ex);
         }
@@ -674,79 +706,102 @@ abstract class LdapAdapter
         SSLContext sslCtx = null;
         Hashtable<String, String> ldapEnv = new Hashtable<>(11);
         boolean trustAllOverride = secure && ldapsValidationDisabled();
+        boolean pki = secure && LdapsValidationMode.PKI.name().equals(getSettings().getCertificateValidationMode()) && !trustAllOverride;
 
         if( secure ){
-            // Jira 1 must not let PKI or missing-mode records enter the old Trust-All path.
-            // The support flag permits recognized PKI records without rewriting their trust settings.
+            // Only the explicitly selected legacy mode or support flag may use Trust-All.
             String mode = getSettings().getCertificateValidationMode();
             if (!LdapsValidationMode.LEGACY_INSECURE.name().equals(mode) &&
-                !(trustAllOverride && LdapsValidationMode.PKI.name().equals(mode))) {
-                throw new ServiceUnavailableException("PKI LDAPS connections require the validating connection implementation");
+                !LdapsValidationMode.PKI.name().equals(mode)) {
+                throw new LdapsFailure(LdapsFailure.Code.POLICY_UNAVAILABLE).namingException();
             }
-            /**
-             * Override certificate authentication to allow any certificate.
-             * Yes, to be 100% security minded we should only allow specified certificates.
-             */
-            if(this.trustAllCerts == null){
-                this.trustAllCerts = new TrustManager[] {
-                    new X509TrustManager() {
-                        /**
-                         * Get accepted cert issuers.
-                         * @return
-                         *  Array of X509 certificates
-                         */
-                        public java.security.cert.X509Certificate[] getAcceptedIssuers() {
-                            return new X509Certificate[0];
-                        }
-                        /**
-                         * Verify that client has a trusted certificate
-                         *
-                         * @param certs
-                         *  Array of x509 certs
-                         * @param authType
-                         *  Ahthentication type
-                         */
-                        public void checkClientTrusted(
-                            java.security.cert.X509Certificate[] certs, String authType) {
-                        }
-                        /**
-                         * Verify that server has a trusted certificate
-                         *
-                         * @param certs
-                         *  Array of x509 certs
-                         * @param authType
-                         *  Ahthentication type
-                         */
-                        public void checkServerTrusted(
-                            java.security.cert.X509Certificate[] certs, String authType) {
-                        }
-                    }
-                };
-            }
-            try{
-                sslCtx = javax.net.ssl.SSLContext.getInstance("SSL");
-                sslCtx.init(null, this.trustAllCerts, null);
-
-                ldapEnv.put( "java.naming.ldap.factory.socket", LdapAdapterSocketFactory.class.getName() );
-                LdapAdapterSocketFactory.set( sslCtx.getSocketFactory() );
+            if (pki) {
+                if (policyFailure != null) throw policyFailure.namingException();
+                if (ldapsPolicy == null || !getSettings().getLDAPHost().equals(host) || ldapsPolicy.port() != port) {
+                    throw new LdapsFailure(LdapsFailure.Code.POLICY_UNAVAILABLE).namingException();
+                }
+                ldapEnv.put("java.naming.ldap.factory.socket", ValidatingLdapsSocketFactory.class.getName());
                 ldapEnv.put(Context.SECURITY_PROTOCOL, "ssl");
-            }catch( Exception e ){
-                logger.error(e);
+            } else {
+                /**
+                 * Override certificate authentication to allow any certificate.
+                 * Yes, to be 100% security minded we should only allow specified certificates.
+                 */
+                if(this.trustAllCerts == null){
+                    this.trustAllCerts = new TrustManager[] {
+                        new X509TrustManager() {
+                            /**
+                             * Get accepted cert issuers.
+                             * @return
+                             *  Array of X509 certificates
+                             */
+                            public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                                return new X509Certificate[0];
+                            }
+                            /**
+                             * Verify that client has a trusted certificate
+                             *
+                             * @param certs
+                             *  Array of x509 certs
+                             * @param authType
+                             *  Ahthentication type
+                             */
+                            public void checkClientTrusted(
+                                java.security.cert.X509Certificate[] certs, String authType) {
+                            }
+                            /**
+                             * Verify that server has a trusted certificate
+                             *
+                             * @param certs
+                             *  Array of x509 certs
+                             * @param authType
+                             *  Ahthentication type
+                             */
+                            public void checkServerTrusted(
+                                java.security.cert.X509Certificate[] certs, String authType) {
+                            }
+                        }
+                    };
+                }
+                try{
+                    sslCtx = javax.net.ssl.SSLContext.getInstance("SSL");
+                    sslCtx.init(null, this.trustAllCerts, null);
+
+                    ldapEnv.put( "java.naming.ldap.factory.socket", LdapAdapterSocketFactory.class.getName() );
+                    ldapEnv.put(Context.SECURITY_PROTOCOL, "ssl");
+                }catch( Exception e ){
+                    // TLS setup failure must never continue into JNDI's default socket path.
+                    LdapAdapterSocketFactory.remove();
+                    throw LdapsFailure.classify(e).namingException();
+                }
             }
         }
 
         ldapEnv.put(Context.INITIAL_CONTEXT_FACTORY, "com.sun.jndi.ldap.LdapCtxFactory");
         ldapEnv.put(Context.REFERRAL, "throw");
-        ldapEnv.put(Context.PROVIDER_URL,  "ldap" + ( secure ? "s" : "") + "://" + host + ":" + port);
+        String urlHost = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+        ldapEnv.put(Context.PROVIDER_URL,  "ldap" + ( secure ? "s" : "") + "://" + urlHost + ":" + port);
         ldapEnv.put(Context.SECURITY_AUTHENTICATION, "simple");
         ldapEnv.put(Context.SECURITY_PRINCIPAL, dn);
         ldapEnv.put(Context.SECURITY_CREDENTIALS, pass);
-        // Temporary Trust-All connections must not be pooled across override changes.
-        ldapEnv.put("com.sun.jndi.ldap.connect.pool", trustAllOverride ? "false" : "true");
+        // PKI and temporary Trust-All connections must not share pooled generations.
+        ldapEnv.put("com.sun.jndi.ldap.connect.pool", pki || trustAllOverride ? "false" : "true");
         ldapEnv.put("com.sun.jndi.ldap.connect.timeout", "30000");
         ldapEnv.put("com.sun.jndi.ldap.read.timeout", "30000");
 
-        return new InitialLdapContext(ldapEnv, null);
+        if (pki) {
+            try (ValidatingLdapsSocketFactory.Scope scope = ValidatingLdapsSocketFactory.use(ldapsPolicy)) {
+                return new InitialLdapContext(ldapEnv, null);
+            } catch (Exception e) {
+                throw LdapsFailure.classify(e).namingException();
+            }
+        }
+        try {
+            if (secure) LdapAdapterSocketFactory.set(sslCtx.getSocketFactory());
+            return new InitialLdapContext(ldapEnv, null);
+        } finally {
+            if (secure) LdapAdapterSocketFactory.remove();
+        }
     }
 
     /**
