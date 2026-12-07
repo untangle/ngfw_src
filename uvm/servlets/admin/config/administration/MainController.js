@@ -96,9 +96,16 @@ Ext.define('Ung.config.administration.MainController', {
             }
             vm.set({
                 adminSettings: result[0],
+                cpOauthImported: false,
                 systemSettings: result[1],
                 googleSettings: result[2]
             });
+
+            var googlePanel = v.down('config-administration-google');
+            if (googlePanel) {
+                googlePanel.getViewModel().set({ secretEditing: false, secretChanged: false });
+            }
+            me.syncCaptivePortalOAuthPendingChanges();
 
             vm.set('panel.saveDisabled', false);
             v.setLoading(false);
@@ -213,6 +220,14 @@ Ext.define('Ung.config.administration.MainController', {
     saveSettings: function () {
         var me = this, v = this.getView(), vm = this.getViewModel();
 
+        var googlePanel = v.down('config-administration-google');
+        if (googlePanel) {
+            googlePanel.syncCaptivePortalOAuthInputs();
+            if (!googlePanel.validateCaptivePortalOAuth()) {
+                return;
+            }
+        }
+
         if (!Util.validateForms(v)) {
             return;
         }
@@ -268,11 +283,12 @@ Ext.define('Ung.config.administration.MainController', {
                 Util.successToast('Administration'.t() + ' settings saved!');
 
                 Ext.fireEvent('resetfields', v);
+                me.syncCaptivePortalOAuthPendingChanges();
                 v.setLoading(false);
             }, 3000);
         }, function (ex) {
             if(!Util.isDestroyed(vm, v)){
-                vm.set('panel.saveDisabled', true);
+                vm.set('panel.saveDisabled', false);
                 v.setLoading(false);
             }
         });
@@ -1018,6 +1034,84 @@ Ext.define('Ung.config.administration.MainController', {
         Rpc.directData('rpc.UvmContext.googleManager.disconnectGoogleDrive');
         me.refreshGoogleTask.run();
         vm.set('settings.googleSettings.authenticationEnabled', false);
+    },
+
+    // captivePortalOAuthExport downloads the stored encrypted credentials as a
+    // JSON envelope for later import wherever the ciphertext can be decrypted.
+    captivePortalOAuthExport: function () {
+        Rpc.asyncData('rpc.adminManager.exportCaptivePortalOAuthCredentials')
+            .then(function (envelope) {
+                if (!envelope) {
+                    Ext.Msg.alert('Export'.t(), 'No Captive Portal Google OAuth credentials are configured.'.t());
+                    return;
+                }
+                var blob = new Blob([envelope], { type: 'application/json' });
+                var url = URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = 'captive-portal-google-oauth.json';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+            }, function (ex) { Util.handleException(ex); });
+    },
+
+    syncCaptivePortalOAuthPendingChanges: function () {
+        var panel = this.getView().down('config-administration-google');
+        if (panel) { panel.syncCaptivePortalOAuthPendingChanges(); }
+    },
+
+    captivePortalOAuthImport: function () {
+        var me = this, v = me.getView(), vm = me.getViewModel();
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'application/json,.json';
+        input.onchange = function () {
+            if (!input.files || !input.files[0]) { return; }
+            var file = input.files[0];
+            if (file.size > 8192) {
+                Ext.Msg.alert('Import'.t(), 'The selected file is larger than the accepted maximum.'.t());
+                return;
+            }
+            var reader = new FileReader();
+            reader.onload = function () {
+                if (Util.isDestroyed(v, vm)) { return; }
+                var credentials;
+                try {
+                    credentials = JSON.parse(reader.result);
+                } catch (error) {
+                    Ext.Msg.alert('Import'.t(), 'The selected file is not valid JSON.'.t());
+                    return;
+                }
+                if (!credentials || credentials.version !== 1 || credentials.kind !== 'captive-portal-google-oauth' ||
+                    typeof credentials.clientId !== 'string' || !/^[A-Za-z0-9._\-]{1,256}$/.test(credentials.clientId) ||
+                    typeof credentials.encryptedClientSecret !== 'string' || !Ext.String.trim(credentials.encryptedClientSecret)) {
+                    Ext.Msg.alert('Import'.t(), 'Select a valid Captive Portal Google OAuth credentials export.'.t());
+                    return;
+                }
+                Ext.Msg.confirm('Import'.t(),
+                    'Import new Captive Portal Google OAuth credentials? Changes take effect when you save Administration settings.'.t(),
+                    function (choice) {
+                        if (choice !== 'yes' || Util.isDestroyed(v, vm)) { return; }
+                        vm.set('adminSettings.cpOAuthClientId', credentials.clientId);
+                        vm.set('adminSettings.cpOAuthEncryptedClientSecret', credentials.encryptedClientSecret);
+                        vm.set('adminSettings.cpOAuthClientSecret', null);
+                        vm.set('adminSettings.cpOAuthClientSecretRedacted', null);
+                        vm.set('cpOauthImported', true);
+                        var panel = v.down('config-administration-google');
+                        if (panel) {
+                            panel.getViewModel().set({ secretEditing: false, secretChanged: false });
+                        }
+                        me.syncCaptivePortalOAuthPendingChanges();
+                    });
+            };
+            reader.onerror = function () {
+                Ext.Msg.alert('Import'.t(), 'Could not read the selected file.'.t());
+            };
+            reader.readAsText(file);
+        };
+        input.click();
     },
 
     handleSelectDirectory: function() {
