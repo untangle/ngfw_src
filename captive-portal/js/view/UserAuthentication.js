@@ -95,6 +95,21 @@ Ext.define('Ung.apps.captive-portal.view.UserAuthentication', {
                 hidden: '{_btnConfigureDisabled}'
             },
             handler: 'configureAuthenticationMethod'
+        }, {
+            xtype: 'button',
+            text: 'Configure Google OAuth Provider'.t(),
+            iconCls: 'fa fa-cog',
+            hidden: true,
+            bind: {
+                hidden: '{settings.authenticationType !== "GOOGLE" && settings.authenticationType !== "ANY_OAUTH"}'
+            },
+            handler: function () {
+                Ung.app.getGlobalController().detectChanges({
+                    resume: function () {
+                        Ung.app.redirectTo('#config/administration/google');
+                    }
+                });
+            }
         }]
     }, {
         title: 'Session Settings'.t(),
