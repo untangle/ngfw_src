@@ -51,7 +51,12 @@ if bay_trail ; then
   fi
 fi
 
-if dpkg --compare-versions $(uname -v | awk '{print $4}') lt "5.10.205-2+untangle4bullseye" ; then
+minimum_kernel_version="5.10.205-2+untangle4bullseye"
+case "$(uname -m)" in
+  x86_64|aarch64) minimum_kernel_version="5.10.262-1+untangle5bullseye" ;;
+esac
+
+if dpkg --compare-versions $(uname -v | awk '{print $4}') lt "$minimum_kernel_version" ; then
   # reboot to latest kernel
   echo "Rebooting after apt-get completes..."
   nohup /usr/bin/uvm-restart reboot >> /var/log/uvm/restart.log 2>&1 &  
