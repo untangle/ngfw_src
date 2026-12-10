@@ -3467,7 +3467,7 @@ server=dynupdate.no-ip.com
         blank interface is accepted in advanced mode.
         """
         args = {
-            "TIMEOUT": "1",
+            "TIMEOUT": "5",
             "MODE": "advanced",
             "HOST": "any",
             "HOST_PORT": "",
