@@ -3269,6 +3269,55 @@ server=dynupdate.no-ip.com
         }
         run_valid_test("TRACE", base_args)
 
+    def test_821_runts_TRACE_vue_argument_alias_and_blank_interface(self):
+        """
+        Verify the Vue tcpdump argument key is normalized and an unused
+        blank interface is accepted in advanced mode.
+        """
+        args = {
+            "TIMEOUT": "1",
+            "MODE": "advanced",
+            "HOST": "any",
+            "HOST_PORT": "",
+            "INTERFACE": "",
+            "FILENAME": "test-vue-alias.pcap",
+            "TCPDUMP_ARGUMENTS": "-n -s 23456",
+        }
+        run_valid_test("TRACE", args)
+
+    def test_822_runts_TRACE_duplicate_argument_names_rejected(self):
+        """
+        Supplying both the old and Vue argument names must not make their
+        iteration order choose which tcpdump argument value is used.
+        """
+        args = {
+            "TIMEOUT": "1",
+            "MODE": "advanced",
+            "HOST": "any",
+            "HOST_PORT": "",
+            "INTERFACE": get_iface(),
+            "FILENAME": "test-vue-alias.pcap",
+            "TRACE_ARGUMENTS": "-n -s 23456",
+            "TCPDUMP_ARGUMENTS": "-n -s 23456",
+        }
+        result = global_functions.uvmContext.networkManager().runTroubleshooting("TRACE", args)
+        assert result is None, "duplicate TRACE_ARGUMENTS alias should be rejected"
+
+    def test_823_runts_TRACE_vue_argument_alias_blocks_exploits(self):
+        """
+        Verify the Vue argument alias receives the same security validation
+        as TRACE_ARGUMENTS.
+        """
+        base_args = {
+            "TIMEOUT": "10",
+            "HOST": "any",
+            "INTERFACE": get_iface(),
+            "FILENAME": "test.pcap",
+            "TCPDUMP_ARGUMENTS": "-n -s 23456",
+            "MODE": "advanced"
+        }
+        run_exploit_test("TRACE", base_args, "TCPDUMP_ARGUMENTS")
+
     def test_081_static_route_nexthop_injection_blocked(self):
         """
         Verify that shell metacharacters in static route nextHop fields

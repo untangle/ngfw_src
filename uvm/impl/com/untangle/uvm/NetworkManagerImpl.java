@@ -66,6 +66,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -3444,6 +3445,7 @@ public class NetworkManagerImpl implements NetworkManager
     {
         List<String> environment_variables = new ArrayList<>();
         List<String> suspiciousEntries = new ArrayList<>();
+        Set<String> normalizedKeys = new HashSet<>();
 
         // Allowed args
         Map<TroubleshootingCommands, Set<String>> allowedArgs =
@@ -3466,10 +3468,22 @@ public class NetworkManagerImpl implements NetworkManager
                 while (keys.hasNext()) {
                     String key = (String) keys.next();
                     String value = String.valueOf(arguments.get(key)).trim();
+                    String normalizedKey = key;
 
-                    validator.validate(command, key, value, allowedArgs, suspiciousEntries);
+                    // Accept the key emitted by the Vue packet test, but keep
+                    // TRACE_ARGUMENTS as the canonical script environment key.
+                    if (command == TroubleshootingCommands.TRACE && key.equals("TCPDUMP_ARGUMENTS")) {
+                        normalizedKey = "TRACE_ARGUMENTS";
+                    }
 
-                    environment_variables.add(key + "=" + value);
+                    // Do not let callers supply both the canonical key and its alias.
+                    if (!normalizedKeys.add(normalizedKey)) {
+                        throw new RuntimeException("Duplicate argument for " + normalizedKey + " in " + command);
+                    }
+
+                    validator.validate(command, normalizedKey, value, allowedArgs, suspiciousEntries);
+
+                    environment_variables.add(normalizedKey + "=" + value);
                 }
             }
 
@@ -3671,7 +3685,12 @@ public class NetworkManagerImpl implements NetworkManager
                 if (!traceSafeChars.matcher(value).matches()) {
                     suspiciousEntries.add("Illegal characters in TRACE_ARGUMENTS");
                 }
-            } else if (!safeChars.matcher(value).matches() && !key.equals("HOST_PORT") && !key.equals("HOST")) {
+            } else if (!safeChars.matcher(value).matches()
+                    && !key.equals("HOST_PORT")
+                    && !key.equals("HOST")
+                    && !(command == TroubleshootingCommands.TRACE
+                        && key.equals("INTERFACE")
+                        && StringUtils.isBlank(value))) {
                 suspiciousEntries.add("Illegal characters in " + key + "=" + value);
             }
 
@@ -3783,6 +3802,9 @@ public class NetworkManagerImpl implements NetworkManager
          * @param suspiciousEntries list to collect validation errors
          */
         private void validateInterface(String value, List<String> suspiciousEntries) {
+            // INTERFACE is unused by TRACE in Advanced mode and is optional in the shell script's Basic mode.
+            if (StringUtils.isBlank(value)) return;
+
             boolean found = false;
 
             for (InterfaceSettings ni : networkSettings.getInterfaces()) {
