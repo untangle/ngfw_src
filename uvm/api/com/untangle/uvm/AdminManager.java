@@ -104,4 +104,15 @@ public interface AdminManager
      *        String.  Reason for login failure.
      */
     void logAdminLoginEvent( String login, boolean local, InetAddress clientAddress, boolean succeeded, String reason );
+
+    /**
+     * Export the stored Captive Portal Google OAuth credentials as a JSON
+     * envelope string suitable for re-import where locally decryptable. The returned
+     * envelope carries the existing PasswordUtil ciphertext unchanged; the
+     * plaintext secret is never decrypted during export.
+     *
+     * @return JSON envelope string, or null if nothing is configured.
+     */
+    String exportCaptivePortalOAuthCredentials();
+
 }

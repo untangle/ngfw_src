@@ -5,8 +5,10 @@ package com.untangle.uvm;
 
 import com.untangle.uvm.event.AdminLoginEvent;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
@@ -25,6 +27,18 @@ public class AdminManagerImpl implements AdminManager
 
     private static final String KERNEL_VERSION_SCRIPT = "/bin/uname -r";
     private static final String REBOOT_COUNT_SCRIPT = System.getProperty("uvm.bin.dir") + "/ut-reboot-count.sh";
+
+    /**
+     * Current AdminSettings schema version. Increment when adding fields that
+     * need a defined on-disk starting state on upgrade.
+     */
+    private static final long SETTINGS_VERSION = 4L;
+
+    /**
+     * Current export envelope version. Bump when the envelope's fields change.
+     */
+    private static final int OAUTH_EXPORT_ENVELOPE_VERSION = 1;
+
     
     private final Logger logger = LogManager.getLogger(this.getClass());
 
@@ -53,29 +67,41 @@ public class AdminManagerImpl implements AdminManager
             logger.warn("No settings found - Initializing new settings.");
 
             AdminSettings newSettings = new AdminSettings();
-            newSettings.setVersion(3L); /* version 3 as of v16.0 */
+            newSettings.setVersion(SETTINGS_VERSION); /* v3 as of v16.0; v4 adds Captive Portal OAuth fields */
             newSettings.addUser(new AdminUserSettings(INITIAL_USER_LOGIN, INITIAL_USER_PASSWORD, INITIAL_USER_DESCRIPTION, ""));
 
             // pass the settings to the OEM override function and use the override settings
             AdminSettings overrideSettings = (AdminSettings)UvmContextFactory.context().oemManager().applyOemOverrides(newSettings);
-            this.setSettings(overrideSettings);
+            this.setSettings(overrideSettings, true);
         }
         else {
             logger.debug("Loading Settings...");
 
             this.settings = readSettings;
 
-            if (this.settings.getVersion() == 2) {
+            if (this.settings.getVersion() == null || this.settings.getVersion() == 2) {
                 /*
                  * If we just loaded version 2 settings, doing a setSettings will blank the passwordHashBase64
                  * field for any user that already has passwordHashShadow defined (which should just be the
                  * 'admin' user.
                  */
                 this.settings.setVersion(3L);
-                this.setSettings(this.settings);
+                this.setSettings(this.settings, true);
             }
 
-            logger.debug("Settings: " + this.settings.toJSONString());
+            if (this.settings.getVersion() == 3) {
+                /*
+                 * v3 -> v4: introduces Captive Portal Google OAuth credentials. Ensure the mode is explicitly DEFAULT on disk so upgraded
+                 * customers stay on the default path.
+                 */
+                this.settings.setCpOAuthCredentialMode(AdminSettings.OAuthCredentialMode.DEFAULT);
+                this.settings.setCpOAuthClientSecret(null);
+                this.settings.setVersion(SETTINGS_VERSION);
+                this.setSettings(this.settings, false);
+            }
+
+            if (logger.isDebugEnabled())
+                logger.debug("Settings: {}", this.settings.toJSONString());
         }
 
         /**
@@ -100,7 +126,8 @@ public class AdminManagerImpl implements AdminManager
      */
     public AdminSettings getSettings()
     {
-        return this.settings;
+        AdminSettings currentSettings = this.settings;
+        return currentSettings == null ? null : currentSettings.copyForReadback();
     }
 
     /**
@@ -111,6 +138,15 @@ public class AdminManagerImpl implements AdminManager
      */
     public void setSettings( final AdminSettings newSettings )
     {
+        try {
+            scrubCaptivePortalOAuthSecret(newSettings);
+        } catch (RuntimeException exception) {
+            logger.warn("Rejected Captive Portal OAuth settings: {}", exception.getClass().getSimpleName());
+            throw exception;
+        } finally {
+            newSettings.setCpOAuthClientSecret(null);
+            newSettings.setCpOAuthClientSecretRedacted(null);
+        }
         this.setSettings( newSettings, true );
     }
 
@@ -119,7 +155,7 @@ public class AdminManagerImpl implements AdminManager
      * @return AdminSettings object.
      */
     public AdminSettings getSettingsV2() {
-        return this.settings;
+        return getSettings();
     }
 
     /**
@@ -127,11 +163,11 @@ public class AdminManagerImpl implements AdminManager
      * @param newSettings AdminSettings object in generic format.
      */
     public void setSettingsV2( final AdminSettings newSettings ) { 
-        this.setSettings( newSettings, true );
+        this.setSettings( newSettings );
     }
 
     /**
-     * Write administrator settings.
+     * Persist internal administrator settings without reprocessing OAuth inputs.
      * 
      * @param newSettings
      *     AdminSettings object.
@@ -140,6 +176,9 @@ public class AdminManagerImpl implements AdminManager
      */
     private void setSettings( final AdminSettings newSettings, boolean setRootPassword )
     {
+        newSettings.setCpOAuthClientSecret(null);
+        newSettings.setCpOAuthClientSecretRedacted(null);
+
         /**
          * Save the settings
          */
@@ -155,7 +194,9 @@ public class AdminManagerImpl implements AdminManager
          * Change current settings
          */
         this.settings = newSettings;
-        try {logger.debug("New Settings: \n" + new org.json.JSONObject(this.settings).toString(2));} catch (Exception e) {}
+        try {
+            if (logger.isDebugEnabled())
+                logger.debug("New Settings: \n{}", this.settings.toJSONString());} catch (Exception e) {}
 
         if ( setRootPassword )
             setRootPasswordAndShadowHash( this.settings );
@@ -220,7 +261,7 @@ public class AdminManagerImpl implements AdminManager
             return "UNKNOWN";
         }
 
-        return new String("yes (" + zshContent.size() + ")");
+        return "yes (" + zshContent.size() + ")";
     }
 
     /**
@@ -277,7 +318,7 @@ public class AdminManagerImpl implements AdminManager
     {
         try {
             for ( AdminUserSettings user : getSettings().getUsers() ) {
-                if ( "admin".equals( user.getUsername() ) )
+                if ( INITIAL_USER_LOGIN.equals( user.getUsername() ) )
                     return user.getEmailAddress();
             }
         } catch ( Exception e ) {
@@ -340,7 +381,7 @@ public class AdminManagerImpl implements AdminManager
         AdminUserSettings admin = null;
 
         for ( AdminUserSettings user : settings.getUsers() ) {
-            if ( "admin".equals( user.getUsername() ) ) {
+            if ( INITIAL_USER_LOGIN.equals( user.getUsername() ) ) {
                 admin = user;
                 break;
             }
@@ -361,7 +402,7 @@ public class AdminManagerImpl implements AdminManager
 
             int exitCode = result.getResult();
             if ( exitCode != 0 ) {
-                logger.warn( "Setting root password returned non-zero exit code: " + exitCode );
+                logger.warn( "Setting root password returned non-zero exit code: {}", exitCode );
             }
 
             String shadowHash = UvmContextImpl.context().execManager().execOutput("awk -F: '/root/ {print $2}' /etc/shadow");
@@ -375,8 +416,105 @@ public class AdminManagerImpl implements AdminManager
             ExecManagerResult result = UvmContextImpl.context().execManager().execCommand( "/usr/sbin/usermod", Arrays.asList("-p", passwordHashShadow, "root") );
             int exitCode = result.getResult();
             if ( exitCode != 0 ) {
-                logger.warn( "Setting root password returned non-zero exit code: " + exitCode );
+                logger.warn( "Setting root password returned non-zero exit code: {}", exitCode );
             }
         }
     }
+
+    /**
+     * Sanitize and validate Captive Portal OAuth fields on an outgoing settings POJO
+     *
+     * @param newSettings
+     *     the settings about to be persisted (mutated in place).
+     */
+    private void scrubCaptivePortalOAuthSecret( AdminSettings newSettings )
+    {
+        String plaintextSecret = newSettings.transientGetCaptivePortalOAuthClientSecret();
+        String submittedEncryptedSecret = newSettings.getCpOAuthEncryptedClientSecret();
+        String clientId = StringUtils.trimToNull(newSettings.getCpOAuthClientId());
+        boolean isCustom = newSettings.getCpOAuthCredentialMode() == AdminSettings.OAuthCredentialMode.CUSTOM;
+        String storedEncryptedSecret = this.settings == null ? null : this.settings.getCpOAuthEncryptedClientSecret();
+
+        String encryptedSecret = resolveCaptivePortalOAuthSecret(plaintextSecret, submittedEncryptedSecret, storedEncryptedSecret, isCustom);
+
+        if (isCustom && (StringUtils.isBlank(clientId) || StringUtils.isBlank(encryptedSecret))) {
+            throw new IllegalArgumentException("Captive Portal OAuth clientId and clientSecret are required for Custom credentials.");
+        }
+
+        newSettings.setCpOAuthClientId(clientId);
+        newSettings.setCpOAuthEncryptedClientSecret(encryptedSecret);
+    }
+
+    /**
+     * Resolve the secret to persist without changing the settings object.
+     *
+     * @param plaintextSecret plaintext replacement, blank to clear, or null for no replacement
+     * @param submittedEncryptedSecret ciphertext submitted with the settings
+     * @param storedEncryptedSecret existing ciphertext used when none is submitted
+     * @param isCustom whether the submitted mode requires usable credentials
+     * @return the resolved ciphertext, or null when cleared or unavailable
+     */
+    private String resolveCaptivePortalOAuthSecret( String plaintextSecret, String submittedEncryptedSecret, String storedEncryptedSecret, boolean isCustom )
+    {
+        if (StringUtils.isNotBlank(plaintextSecret)) {
+            return encryptCaptivePortalOAuthSecret(plaintextSecret);
+        }
+        if (plaintextSecret != null) {
+            return null;
+        }
+
+        String encryptedSecret = StringUtils.isBlank(submittedEncryptedSecret) ? storedEncryptedSecret : submittedEncryptedSecret;
+        boolean requiresValidation = isCustom || !StringUtils.equals(encryptedSecret, storedEncryptedSecret);
+        if (requiresValidation && StringUtils.isNotBlank(encryptedSecret) && StringUtils.isBlank(PasswordUtil.getDecryptPassword(encryptedSecret))) {
+            throw new IllegalArgumentException("Captive Portal OAuth client secret could not be decrypted. Enter the secret again or import usable credentials.");
+        }
+        return encryptedSecret;
+    }
+
+    /**
+     * Encrypt a plaintext replacement and reject unusable encryption output.
+     *
+     * @param plaintextSecret the nonblank plaintext replacement
+     * @return the encrypted secret
+     */
+    private String encryptCaptivePortalOAuthSecret( String plaintextSecret )
+    {
+        String encryptedSecret = PasswordUtil.getEncryptPassword(plaintextSecret);
+        if (StringUtils.isBlank(encryptedSecret)) {
+            throw new IllegalStateException("Failed to encrypt Captive Portal OAuth client secret.");
+        }
+        return encryptedSecret;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @return JSON envelope string carrying the stored client ID and the
+     *     existing PasswordUtil ciphertext, or null when nothing is configured
+     *     or the envelope cannot be built.
+     */
+    public String exportCaptivePortalOAuthCredentials()
+    {
+        AdminSettings s = this.settings;
+        if (s == null) return null;
+
+        String clientId = s.getCpOAuthClientId();
+        String enc = s.getCpOAuthEncryptedClientSecret();
+        if (StringUtils.isBlank(clientId) || StringUtils.isBlank(enc)) {
+            return null;
+        }
+
+        try {
+            JSONObject envelope = new JSONObject();
+            envelope.put("version", OAUTH_EXPORT_ENVELOPE_VERSION);
+            envelope.put("kind", "captive-portal-google-oauth");
+            envelope.put("clientId", clientId == null ? JSONObject.NULL : clientId);
+            envelope.put("encryptedClientSecret", enc == null ? JSONObject.NULL : enc);
+            return envelope.toString();
+        } catch (org.json.JSONException e) {
+            logger.warn("Failed to build Captive Portal OAuth export envelope.", e);
+            return null;
+        }
+    }
+
 }
