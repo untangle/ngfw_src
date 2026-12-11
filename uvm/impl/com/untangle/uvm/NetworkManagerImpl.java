@@ -3498,7 +3498,10 @@ public class NetworkManagerImpl implements NetworkManager
             );
 
         } catch (SafeCheckValidationException ex) {
-            logger.warn("runTroubleshooting rejected invalid request: {}", ex.getMessage());
+            String rejectionDetails = suspiciousEntries.isEmpty()
+                    ? ex.getMessage()
+                    : String.join(", ", suspiciousEntries);
+            logger.warn("runTroubleshooting rejected invalid request for {}: {}", command, rejectionDetails);
             throw ex;
         } catch (Exception ex) {
             logger.warn("runTroubleshooting failed for " + command, ex);
@@ -3695,7 +3698,7 @@ public class NetworkManagerImpl implements NetworkManager
                     && !(command == TroubleshootingCommands.TRACE
                         && key.equals("INTERFACE")
                         && StringUtils.isBlank(value))) {
-                suspiciousEntries.add("Illegal characters in " + key + "=" + value);
+                suspiciousEntries.add("Illegal characters in " + key);
             }
 
             switch (key) {
@@ -3706,7 +3709,7 @@ public class NetworkManagerImpl implements NetworkManager
                     break;
                 case "URL":
                     if (!urlPat.matcher(value).matches()) {
-                        suspiciousEntries.add("Invalid URL: " + value);
+                        suspiciousEntries.add("Invalid URL");
                     }
                     break;
                 case "HOST_PORT":
@@ -3718,13 +3721,13 @@ public class NetworkManagerImpl implements NetworkManager
                 case "MODE":
                     if (!Set.of("basic", "advanced")
                             .contains(value.toLowerCase(Locale.ROOT))) {
-                        suspiciousEntries.add("Invalid MODE: " + value);
+                        suspiciousEntries.add("Invalid MODE");
                     }
                     break;
                 case "PROTOCOL":
                     if (!Set.of("tcp", "udp", "icmp", "t", "u", "i")
                             .contains(value.toLowerCase(Locale.ROOT))) {
-                        suspiciousEntries.add("Invalid PROTOCOL: " + value);
+                        suspiciousEntries.add("Invalid PROTOCOL");
                     }
                     break;
                 case "INTERFACE":
@@ -3732,7 +3735,7 @@ public class NetworkManagerImpl implements NetworkManager
                     break;
                 case "FILENAME":
                     if (!pcapFilePat.matcher(value).matches()) {
-                        suspiciousEntries.add("Invalid .pcap filename: " + value);
+                        suspiciousEntries.add("Invalid .pcap filename");
                     }
                     break;
                 case "TRACE_ARGUMENTS":
@@ -3758,7 +3761,7 @@ public class NetworkManagerImpl implements NetworkManager
                     || ipv6Pat.matcher(value).matches();
 
             if (!valid) {
-                suspiciousEntries.add("Invalid host: " + value);
+                suspiciousEntries.add("Invalid host");
             }
         }
 
@@ -3775,10 +3778,10 @@ public class NetworkManagerImpl implements NetworkManager
             try {
                 int p = Integer.parseInt(value);
                 if (p < 1 || p > 65535) {
-                    suspiciousEntries.add("Invalid port: " + value);
+                    suspiciousEntries.add("Invalid port");
                 }
             } catch (Exception ex) {
-                suspiciousEntries.add("Non-numeric port: " + value);
+                suspiciousEntries.add("Non-numeric port");
             }
         }
 
@@ -3792,10 +3795,10 @@ public class NetworkManagerImpl implements NetworkManager
             try {
                 int t = Integer.parseInt(value);
                 if (t < 1 || t > 120) {
-                    suspiciousEntries.add("Invalid timeout: " + value);
+                    suspiciousEntries.add("Invalid timeout");
                 }
             } catch (Exception ex) {
-                suspiciousEntries.add("Non-numeric timeout: " + value);
+                suspiciousEntries.add("Non-numeric timeout");
             }
         }
 
@@ -3821,7 +3824,7 @@ public class NetworkManagerImpl implements NetworkManager
             if (value.equals("tun0")) found = true;
 
             if (!found) {
-                suspiciousEntries.add("Invalid interface: " + value);
+                suspiciousEntries.add("Invalid interface");
             }
         }
 
@@ -3839,7 +3842,7 @@ public class NetworkManagerImpl implements NetworkManager
                 String arg = parts[i];
 
                 if (forbiddenFlags.contains(arg)) {
-                    suspiciousEntries.add("Forbidden tcpdump flag: " + arg);
+                    suspiciousEntries.add("Forbidden tcpdump flag");
                     continue;
                 }
 
@@ -3847,7 +3850,7 @@ public class NetworkManagerImpl implements NetworkManager
 
                 if (numericFlags.contains(arg)) {
                     if (i + 1 >= parts.length || !parts[i + 1].matches("^\\d+$")) {
-                        suspiciousEntries.add("Invalid numeric param for " + arg);
+                        suspiciousEntries.add("Invalid numeric parameter for tcpdump flag " + arg);
                     }
                     i++;
                     continue;
@@ -3855,7 +3858,7 @@ public class NetworkManagerImpl implements NetworkManager
 
                 if (stringFlags.contains(arg)) {
                     if (i + 1 >= parts.length) {
-                        suspiciousEntries.add("Missing string param for " + arg);
+                        suspiciousEntries.add("Missing string parameter for tcpdump flag " + arg);
                     }
                     i++;
                     continue;
@@ -3872,12 +3875,12 @@ public class NetworkManagerImpl implements NetworkManager
                 // BPF filter allowlist
                 if (!arg.startsWith("-")) {
                     if (!arg.matches("^(host|net|port)\\s*[A-Za-z0-9./]+$")) {
-                        suspiciousEntries.add("Invalid BPF filter: " + arg);
+                        suspiciousEntries.add("Invalid BPF filter");
                     }
                     continue;
                 }
 
-                suspiciousEntries.add("Unknown flag: " + arg);
+                suspiciousEntries.add("Unknown tcpdump flag");
             }
         }
     }
