@@ -45,6 +45,7 @@ import com.untangle.uvm.network.generic.InterfaceStatusGeneric;
 import com.untangle.uvm.network.generic.NetworkSettingsGeneric;
 import com.untangle.uvm.servlet.DownloadHandler;
 import com.untangle.uvm.util.ObjectMatcher;
+import com.untangle.uvm.util.SafeCheckValidationException;
 
 import org.apache.commons.lang3.SerializationUtils;
 import org.apache.commons.lang3.math.NumberUtils;
@@ -3478,7 +3479,7 @@ public class NetworkManagerImpl implements NetworkManager
 
                     // Do not let callers supply both the canonical key and its alias.
                     if (!normalizedKeys.add(normalizedKey)) {
-                        throw new RuntimeException("Duplicate argument for " + normalizedKey + " in " + command);
+                        throw new SafeCheckValidationException("Duplicate argument in troubleshooting request for " + command);
                     }
 
                     validator.validate(command, normalizedKey, value, allowedArgs, suspiciousEntries);
@@ -3488,7 +3489,7 @@ public class NetworkManagerImpl implements NetworkManager
             }
 
             if (!suspiciousEntries.isEmpty()) {
-                throw new RuntimeException("Blocked due to suspicious entries: " + suspiciousEntries);
+                throw new SafeCheckValidationException("Invalid arguments for troubleshooting command " + command);
             }
 
             return UvmContextFactory.context().execManager().execEvil(
@@ -3496,9 +3497,12 @@ public class NetworkManagerImpl implements NetworkManager
                     environment_variables.toArray(new String[0])
             );
 
+        } catch (SafeCheckValidationException ex) {
+            logger.warn("runTroubleshooting rejected invalid request: {}", ex.getMessage());
+            throw ex;
         } catch (Exception ex) {
-            logger.warn("runTroubleshooting failed: ", ex);
-            return null;
+            logger.warn("runTroubleshooting failed for " + command, ex);
+            throw new RuntimeException("Unable to start troubleshooting test", ex);
         }
     }
 
@@ -3677,7 +3681,7 @@ public class NetworkManagerImpl implements NetworkManager
 
             // Reject unexpected args
             if (!allowedArgs.get(command).contains(key)) {
-                throw new RuntimeException("Unexpected argument for " + command + ": " + key);
+                throw new SafeCheckValidationException("Unexpected argument in troubleshooting request for " + command);
             }
 
             // Reject dangerous characters
