@@ -441,8 +441,8 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
             form = view.down('form');
 
         // Replicate parent: add editor fields to form without calling form.isValid() yet.
-        // Calling callParent() triggers form.isValid() synchronously, which makes a blocking
         // RPC call (netspaceManager.isNetworkAvailable) for each remote network, freezing the UI.
+        // instead of calling callParent() i.e. this.callParent([view]) , used below code to avoid calling form.isValid() synchronously.
         for (var i = 0; i < fields.length; i++) {
             form.add(fields[i]);
         }
