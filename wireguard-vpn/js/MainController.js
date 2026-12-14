@@ -472,8 +472,11 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
         // before the synchronous blocking RPC calls execute.
         Ext.defer(function () {
             if (Util.isDestroyed(view)) { return; }
-            form.isValid();
-            view.setLoading(false);
+            try {
+                form.isValid();
+            } finally {
+                view.setLoading(false);
+            }
         }, 50);
     },
 
