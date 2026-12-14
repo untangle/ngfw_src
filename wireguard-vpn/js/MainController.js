@@ -470,14 +470,16 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
 
         // Defer form.isValid() so the browser can repaint and show the loading mask
         // before the synchronous blocking RPC calls execute.
-        Ext.defer(function () {
+        // 150ms matches the established DelayedTask pattern used in pasteTunnel (remoteToRecordTask).
+        var validationTask = new Ext.util.DelayedTask(function () {
             if (Util.isDestroyed(view)) { return; }
             try {
                 form.isValid();
             } finally {
                 view.setLoading(false);
             }
-        }, 50);
+        });
+        validationTask.delay(150);
     },
 
     endpointTypeComboChange: function(combo, newValue, oldValue){
