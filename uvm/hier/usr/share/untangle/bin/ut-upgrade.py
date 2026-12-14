@@ -179,6 +179,31 @@ def check_disk_health():
 SETTINGS_DIR = "/usr/share/untangle/settings/untangle-vm"
 SETTINGS_BACKUP = "/tmp/.ut-upgrade-settings-backup"
 
+def find_ebtables_legacy():
+    for path in ("/sbin/ebtables-legacy", "/usr/sbin/ebtables-legacy"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            # Keep the alias name: multicall binaries can depend on argv[0].
+            return path
+    return None
+
+def has_legacy_broute_redirect():
+    # Resolve on each inspection because package upgrades may move the binary.
+    path = find_ebtables_legacy()
+    if path is None:
+        log("WARNING: Cannot inspect legacy broute: ebtables-legacy is not executable at /sbin or /usr/sbin")
+        return False
+    try:
+        result = subprocess.run([path, "-t", "broute", "-L"],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        log("WARNING: ebtables-legacy broute inspection failed: %s" % error)
+        return False
+    if result.returncode != 0:
+        log("WARNING: %s broute inspection failed (exit %s): %s" %
+            (path, result.returncode, result.stderr.strip()))
+        return False
+    return "redirect" in result.stdout
+
 def backup_uvm_settings():
     if os.path.isdir(SETTINGS_DIR):
         log("Pre-upgrade: backing up UVM settings directory")
@@ -253,9 +278,7 @@ def is_bookworm_upgrade():
             return True
         # bridge broute may be nft or ebtables-legacy (trixie uses legacy for redirect support)
         if "bridge broute" not in result.stdout:
-            ebt_result = subprocess.run(["/sbin/ebtables-legacy", "-t", "broute", "-L"],
-                                        capture_output=True, text=True, timeout=5)
-            if "redirect" not in ebt_result.stdout:
+            if not has_legacy_broute_redirect():
                 log("Bookworm post-upgrade fixups needed: broute missing on kernel %s" % running_kernel)
                 return True
     except:
@@ -361,15 +384,15 @@ def post_upgrade_fixups():
             log("Post-upgrade: OK - %s present" % table)
         else:
             log("Post-upgrade: WARNING - %s missing" % table)
-    if "bridge broute" in result.stdout:
+    broute_verified = "bridge broute" in result.stdout
+    if broute_verified:
         log("Post-upgrade: OK - bridge broute present (nft)")
     else:
-        ebt_result = subprocess.run("/sbin/ebtables-legacy -t broute -L 2>/dev/null || true",
-                                    shell=True, capture_output=True, text=True)
-        if "redirect" in ebt_result.stdout:
+        broute_verified = has_legacy_broute_redirect()
+        if broute_verified:
             log("Post-upgrade: OK - bridge broute present (ebtables-legacy)")
         else:
-            log("Post-upgrade: WARNING - bridge broute missing")
+            log("Post-upgrade: WARNING - bridge broute missing or could not be verified")
 
     # Flag that reboot is needed if still on old kernel
     running_kernel = platform.release()
@@ -396,6 +419,8 @@ def post_upgrade_fixups():
         log("Post-upgrade: TO CANCEL the auto-reboot run: shutdown -c")
         log("")
         cmd_to_log("shutdown -r +1 'Bookworm upgrade complete - rebooting to activate kernel. Run shutdown -c to cancel.'")
+
+    return broute_verified
 
 # ---- Trixie upgrade helpers ---- #
 
@@ -475,13 +500,7 @@ def is_trixie_upgrade():
             return True
         # bridge broute may be nft or ebtables-legacy (trixie uses legacy for redirect support)
         if "bridge broute" not in result.stdout:
-            try:
-                ebt_result = subprocess.run(["/sbin/ebtables-legacy", "-t", "broute", "-L"],
-                                            capture_output=True, text=True, timeout=5)
-                if "redirect" not in ebt_result.stdout:
-                    log("Trixie post-upgrade fixups needed: broute missing despite flag on kernel %s" % running_kernel)
-                    return True
-            except:
+            if not has_legacy_broute_redirect():
                 log("Trixie post-upgrade fixups needed: broute missing despite flag on kernel %s" % running_kernel)
                 return True
     except:
@@ -597,15 +616,15 @@ def post_upgrade_fixups_trixie():
         else:
             log("Post-upgrade: WARNING - %s missing" % table)
     # bridge broute may be nft or ebtables-legacy (redirect target not in nf_tables)
-    if "bridge broute" in result.stdout:
+    broute_verified = "bridge broute" in result.stdout
+    if broute_verified:
         log("Post-upgrade: OK - bridge broute present (nft)")
     else:
-        ebt_result = subprocess.run("/sbin/ebtables-legacy -t broute -L 2>/dev/null || true",
-                                    shell=True, capture_output=True, text=True)
-        if "redirect" in ebt_result.stdout:
+        broute_verified = has_legacy_broute_redirect()
+        if broute_verified:
             log("Post-upgrade: OK - bridge broute present (ebtables-legacy)")
         else:
-            log("Post-upgrade: WARNING - bridge broute missing")
+            log("Post-upgrade: WARNING - bridge broute missing or could not be verified")
 
     log("Post-upgrade: refreshing PG collation metadata (glibc 2.36 -> 2.41 on trixie changes collation version)")
     # Ensure PostgreSQL is up before REFRESH. dpkg --configure / sync-settings can transition
@@ -647,14 +666,21 @@ def post_upgrade_fixups_trixie():
     time.sleep(5)
     cmd_to_log("systemctl start untangle-vm")
 
+    if not broute_verified:
+        log("Post-upgrade: rechecking legacy broute after runtime restart")
+        broute_verified = has_legacy_broute_redirect()
+
     fixup_done_flag = "/var/lib/untangle-vm/.trixie-upgrade-fixups-done"
-    try:
-        os.makedirs(os.path.dirname(fixup_done_flag), exist_ok=True)
-        with open(fixup_done_flag, "w") as f:
-            f.write("trixie upgrade fixups completed at %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
-        log("Post-upgrade: marked fixups complete at %s" % fixup_done_flag)
-    except:
-        log("Post-upgrade: WARNING - could not write fixup done flag")
+    if broute_verified:
+        try:
+            os.makedirs(os.path.dirname(fixup_done_flag), exist_ok=True)
+            with open(fixup_done_flag, "w") as f:
+                f.write("trixie upgrade fixups completed at %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            log("Post-upgrade: marked fixups complete at %s" % fixup_done_flag)
+        except:
+            log("Post-upgrade: WARNING - could not write fixup done flag")
+    else:
+        log("Post-upgrade: WARNING - not marking Trixie fixups complete: bridge broute was not verified")
 
     # Flag that reboot is needed if still on a pre-trixie kernel. Mirrors the
     # bookworm reboot-required pattern so UI/admin tooling can detect "trixie
@@ -681,7 +707,9 @@ def post_upgrade_fixups_trixie():
         log("")
         cmd_to_log("shutdown -r +1 'Trixie upgrade complete - rebooting to activate kernel. Run shutdown -c to cancel.'")
 
-    log("Post-upgrade: Trixie fixups complete")
+    if broute_verified:
+        log("Post-upgrade: Trixie fixups complete")
+    return broute_verified
 
 def disable_compromised_ca_certificates():
     """
@@ -884,11 +912,12 @@ autoremove()
 log_date("")
 log("")
 
+bridge_verified = True
 if bookworm_upgrade:
-    post_upgrade_fixups()
+    bridge_verified = post_upgrade_fixups()
     log("")
 elif trixie_upgrade:
-    post_upgrade_fixups_trixie()
+    bridge_verified = post_upgrade_fixups_trixie()
     log("")
 
 disable_compromised_ca_certificates()
@@ -903,6 +932,10 @@ depmod()
 
 log_date("")
 log("")
+
+if not bridge_verified:
+    log("Post-upgrade: ERROR - upgrade fixups incomplete: bridge broute was not verified")
+    sys.exit(1)
 
 log_date( os.path.basename( sys.argv[0]) + " done." )
 

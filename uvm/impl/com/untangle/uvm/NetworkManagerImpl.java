@@ -335,6 +335,21 @@ public class NetworkManagerImpl implements NetworkManager
     }
 
     /**
+     * Find a DHCP interface command in the supported system directories.
+     * @param command the interface command name
+     * @return an executable regular file path, or null if neither path is usable
+     */
+    private static String findDhcpCommand( String command )
+    {
+        for ( String directory : List.of("/sbin", "/usr/sbin") ) {
+            File candidate = new File(directory, command);
+            if ( candidate.isFile() && candidate.canExecute() )
+                return candidate.getPath();
+        }
+        return null;
+    }
+
+    /**
      * Renew the DHCP lease for the provided interface
      * @param interfaceId
      */
@@ -357,8 +372,23 @@ public class NetworkManagerImpl implements NetworkManager
             return;
         }
         
-        // just bring the interface up and down 
-        result = UvmContextFactory.context().execManager().execCommand("/sbin/ifdown", List.of(devName));
+        // Resolve both commands before taking the interface down.
+        String ifdown = findDhcpCommand("ifdown");
+        String ifup = findDhcpCommand("ifup");
+        if ( ifdown == null || ifup == null ) {
+            if ( ifdown == null )
+                logger.error("Unable to renew DHCP lease on {}: ifdown is not an executable regular file in /sbin or /usr/sbin", devName);
+            if ( ifup == null )
+                logger.error("Unable to renew DHCP lease on {}: ifup is not an executable regular file in /sbin or /usr/sbin", devName);
+            return;
+        }
+
+        // Always attempt ifup, even if ifdown reports an error.
+        result = UvmContextFactory.context().execManager().execCommand(ifdown, List.of(devName));
+        if ( result == null || !Integer.valueOf(0).equals(result.getResult()) )
+            logger.error("DHCP lease renewal: {} {} failed (exit {}): {}", ifdown, devName,
+                         result == null ? "unknown" : result.getResult(),
+                         result == null ? "no command result" : result.getOutput());
         if (result != null) {
             try {
                 String[] lines = result.getOutput().split("\\r?\\n");
@@ -368,7 +398,11 @@ public class NetworkManagerImpl implements NetworkManager
             } catch (Exception e) {}
         }
 
-        result = UvmContextFactory.context().execManager().execCommand("/sbin/ifup", List.of(devName));
+        result = UvmContextFactory.context().execManager().execCommand(ifup, List.of(devName));
+        if ( result == null || !Integer.valueOf(0).equals(result.getResult()) )
+            logger.error("DHCP lease renewal: {} {} failed (exit {}): {}", ifup, devName,
+                         result == null ? "unknown" : result.getResult(),
+                         result == null ? "no command result" : result.getOutput());
         if (result != null) {
             try {
                 String lines[] = result.getOutput().split("\\r?\\n");
