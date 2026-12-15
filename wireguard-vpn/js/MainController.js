@@ -428,20 +428,28 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
         return Util.getUnusedPoolAddr(addressPool, store, 'peerAddress');
     },
 
-    // Override onAfterRender so we can prepopulate the peerAddress field with the next
-    // available address from the wireguard tunnel address pool.  We loop through the
-    // existing tunnels to make sure we select an address that isn't already used.  After
-    // setting the peerAddress, we then call the default onAfterRender.
+    // validate form after render to avoid blocking RPC calls for each remote network
+    // which freezes the UI for a long time when editing a tunnel with many remote networks.
+    // The form will be validated after a short delay to allow the browser to repaint and show a loading mask.
     onAfterRender: function (view) {
         var me = this,
-            grid = this.mainGrid, vm = this.getViewModel(),
-            record = vm.get('record');
 
-        this.callParent([view]);
+        grid = this.mainGrid,
+            vm = this.getViewModel(),
+            record = vm.get('record'),
+            fields = grid.editorFields,
+            form = view.down('form');
 
-        // Set routed networks from the profiles selected for a tunnel dynamically
+        // Replicate parent: add editor fields to form without calling form.isValid() yet.
+        // RPC call (netspaceManager.isNetworkAvailable) for each remote network, freezing the UI.
+        // instead of calling callParent() i.e. this.callParent([view]) , used below code to avoid calling form.isValid() synchronously.
+        for (var i = 0; i < fields.length; i++) {
+            form.add(fields[i]);
+        }
+
+        // Fast WireGuard-specific setup (no RPC calls)
         var rnProfileList;
-        if(record.get('routedNetworkProfiles')) {
+        if (record.get('routedNetworkProfiles')) {
             rnProfileList = record.get('routedNetworkProfiles').list;
         }
         me.setRoutedNetworksFromProfiles(rnProfileList, vm, record);
@@ -450,6 +458,28 @@ Ext.define('Ung.apps.wireguard-vpn.cmp.WireGuardVpnTunnelRecordEditorController'
         );
 
         view.getEl().on('paste', me.pasteTunnel);
+
+        // Show a loading mask when editing a tunnel with remote networks so the dialog
+        // is usable immediately while the per-network RPC validation runs in the background.
+        var hasNetworks = !record.get('markedForNew') &&
+            record.get('networks') &&
+            record.get('networks').trim().length > 0;
+        if (hasNetworks) {
+            view.setLoading('Loading...'.t());
+        }
+
+        // Defer form.isValid() so the browser can repaint and show the loading mask
+        // before the synchronous blocking RPC calls execute.
+        // 150ms matches the established DelayedTask pattern used in pasteTunnel (remoteToRecordTask).
+        var validationTask = new Ext.util.DelayedTask(function () {
+            if (Util.isDestroyed(view)) { return; }
+            try {
+                form.isValid();
+            } finally {
+                view.setLoading(false);
+            }
+        });
+        validationTask.delay(150);
     },
 
     endpointTypeComboChange: function(combo, newValue, oldValue){
