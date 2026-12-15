@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Remote interface for administrative user management.
@@ -515,6 +517,69 @@ public class AdminManagerImpl implements AdminManager
             logger.warn("Failed to build Captive Portal OAuth export envelope.", e);
             return null;
         }
+    }
+
+    /**
+     * {@inheritDoc}
+     * @return Credential mode and public client ID, without client secrets.
+     */
+    public Map<String, String> getCaptivePortalOAuthConfig()
+    {
+        AdminSettings.OAuthCredentialMode mode = getCaptivePortalOAuthCredentialMode();
+        if (mode == null) {
+            throw new IllegalStateException("Captive Portal Google OAuth configuration is unavailable.");
+        }
+        Map<String, String> config = new HashMap<>();
+        config.put("credentialMode", mode.name());
+        config.put("clientId", this.settings.getCpOAuthClientId());
+        return config;
+    }
+
+    /**
+     * {@inheritDoc}
+     * @param authorizationCode Code forwarded by the existing auth relay.
+     * @return A map with either a verified email or a sanitized error.
+     */
+    public Map<String, String> getCaptivePortalOAuthEmail(String authorizationCode)
+    {
+        try {
+            if (!CaptivePortalOAuthClient.isValidAuthorizationCode(authorizationCode)) {
+                throw new CaptivePortalOAuthClient.ExchangeFailure("invalid authorization code");
+            }
+            AdminSettings.OAuthCredentialMode mode = getCaptivePortalOAuthCredentialMode();
+            if (mode == null) {
+                throw new CaptivePortalOAuthClient.ExchangeFailure("Google OAuth configuration is unavailable");
+            }
+            if (mode != AdminSettings.OAuthCredentialMode.CUSTOM) {
+                throw new CaptivePortalOAuthClient.ExchangeFailure("Custom Google OAuth is not enabled");
+            }
+            UvmContext context = UvmContextFactory.context();
+            UriManager uriManager = context == null ? null : context.uriManager();
+            if (uriManager == null) {
+                throw new CaptivePortalOAuthClient.ExchangeFailure("Google OAuth relay configuration is unavailable");
+            }
+            String clientId = this.settings.getCpOAuthClientId();
+            String clientSecret = PasswordUtil.getDecryptPassword(this.settings.getCpOAuthEncryptedClientSecret());
+            String redirectUri = uriManager.getUri("https://auth-relay.edge.arista.com/callback.php");
+            return Map.of("email", CaptivePortalOAuthClient.getEmail(clientId, clientSecret, authorizationCode, redirectUri));
+        } catch (CaptivePortalOAuthClient.ExchangeFailure failure) {
+            String reason = failure.getMessage();
+            logger.warn("Captive Portal Custom Google authentication failed ({}).", reason);
+            return Map.of("error", reason);
+        } catch (Exception exception) {
+            logger.warn("Captive Portal Custom Google authentication failed ({}).", exception.getClass().getSimpleName());
+            throw new IllegalStateException("Captive Portal Google authentication failed.");
+        }
+    }
+
+    /**
+     * Reads the configured credential mode if settings are available.
+     * @return credential mode, or null if not available
+     */
+    private AdminSettings.OAuthCredentialMode getCaptivePortalOAuthCredentialMode()
+    {
+        AdminSettings currentSettings = this.settings;
+        return currentSettings == null ? null : currentSettings.getCpOAuthCredentialMode();
     }
 
 }

@@ -4,6 +4,7 @@
 package com.untangle.uvm;
 
 import java.net.InetAddress;
+import java.util.Map;
 
 /**
  * Describe interface <code>AdminManager</code> here.
@@ -114,5 +115,18 @@ public interface AdminManager
      * @return JSON envelope string, or null if nothing is configured.
      */
     String exportCaptivePortalOAuthCredentials();
+
+    /**
+     * Return the Captive Portal Google credential mode and public client ID.
+     * @return Secret-free configuration, with credentialMode and clientId keys.
+     */
+    Map<String, String> getCaptivePortalOAuthConfig();
+
+    /**
+     * Exchange a Custom Google authorization code for a verified email address.
+     * @param authorizationCode Code returned through the existing auth relay.
+     * @return An email result or a sanitized error, never tokens or client credentials.
+     */
+    Map<String, String> getCaptivePortalOAuthEmail(String authorizationCode);
 
 }
