@@ -203,7 +203,7 @@ Ext.define('Ung.apps.reports.MainController', {
         formPanel.submit({
             waitMsg: 'Please wait while data is imported...'.t(),
             success: function () {
-                if(!Util.isDestroyed(formpanel)){
+                if(!Util.isDestroyed(formPanel)){
                     formPanel.down('filefield').reset();
                 }
                 // Ext.MessageBox.alert('Succeeded'.t(), 'Upload Data Succeeded'.t());

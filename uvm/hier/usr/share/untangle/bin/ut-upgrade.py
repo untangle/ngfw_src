@@ -248,9 +248,16 @@ def is_bookworm_upgrade():
     try:
         result = subprocess.run(["/usr/sbin/nft", "list", "tables"],
                                 capture_output=True, text=True, timeout=5)
-        if "inet tune" not in result.stdout or "bridge broute" not in result.stdout:
+        if "inet tune" not in result.stdout:
             log("Bookworm post-upgrade fixups needed: nft tables incomplete on kernel %s" % running_kernel)
             return True
+        # bridge broute may be nft or ebtables-legacy (trixie uses legacy for redirect support)
+        if "bridge broute" not in result.stdout:
+            ebt_result = subprocess.run(["/sbin/ebtables-legacy", "-t", "broute", "-L"],
+                                        capture_output=True, text=True, timeout=5)
+            if "redirect" not in ebt_result.stdout:
+                log("Bookworm post-upgrade fixups needed: broute missing on kernel %s" % running_kernel)
+                return True
     except:
         pass
 
@@ -333,6 +340,11 @@ def post_upgrade_fixups():
     cmd_to_log("ip link add ifb0 type ifb 2>/dev/null || true")
     cmd_to_log("ip link set ifb0 up 2>/dev/null || true")
 
+    # Undo NGFW-12900 iptables-legacy override before regenerating rules
+    log("Post-upgrade: ensuring iptables-nft is the active alternative")
+    cmd_to_log("update-alternatives --auto iptables 2>/dev/null || true")
+    cmd_to_log("update-alternatives --auto ip6tables 2>/dev/null || true")
+
     # Regenerate all network rules (iptables, nftables bridge/broute/tune)
     log("Post-upgrade: running sync-settings to regenerate rules")
     cmd_to_log("sync-settings || true")
@@ -344,11 +356,20 @@ def post_upgrade_fixups():
     # Check for required nft tables
     result = subprocess.run("nft list tables 2>/dev/null || true",
                             shell=True, capture_output=True, text=True)
-    for table in ["bridge broute", "bridge mangle", "inet tune"]:
+    for table in ["bridge mangle", "inet tune"]:
         if table in result.stdout:
             log("Post-upgrade: OK - %s present" % table)
         else:
             log("Post-upgrade: WARNING - %s missing" % table)
+    if "bridge broute" in result.stdout:
+        log("Post-upgrade: OK - bridge broute present (nft)")
+    else:
+        ebt_result = subprocess.run("/sbin/ebtables-legacy -t broute -L 2>/dev/null || true",
+                                    shell=True, capture_output=True, text=True)
+        if "redirect" in ebt_result.stdout:
+            log("Post-upgrade: OK - bridge broute present (ebtables-legacy)")
+        else:
+            log("Post-upgrade: WARNING - bridge broute missing")
 
     # Flag that reboot is needed if still on old kernel
     running_kernel = platform.release()
@@ -453,9 +474,20 @@ def is_trixie_upgrade():
     try:
         result = subprocess.run(["/usr/sbin/nft", "list", "tables"],
                                 capture_output=True, text=True, timeout=5)
-        if "inet tune" not in result.stdout or "bridge broute" not in result.stdout:
+        if "inet tune" not in result.stdout:
             log("Trixie post-upgrade fixups needed: nft tables incomplete despite flag on kernel %s" % running_kernel)
             return True
+        # bridge broute may be nft or ebtables-legacy (trixie uses legacy for redirect support)
+        if "bridge broute" not in result.stdout:
+            try:
+                ebt_result = subprocess.run(["/sbin/ebtables-legacy", "-t", "broute", "-L"],
+                                            capture_output=True, text=True, timeout=5)
+                if "redirect" not in ebt_result.stdout:
+                    log("Trixie post-upgrade fixups needed: broute missing despite flag on kernel %s" % running_kernel)
+                    return True
+            except:
+                log("Trixie post-upgrade fixups needed: broute missing despite flag on kernel %s" % running_kernel)
+                return True
     except:
         pass
 
@@ -547,6 +579,10 @@ def post_upgrade_fixups_trixie():
     cmd_to_log("ip link add ifb0 type ifb 2>/dev/null || true")
     cmd_to_log("ip link set ifb0 up 2>/dev/null || true")
 
+    log("Post-upgrade: ensuring iptables-nft is the active alternative")
+    cmd_to_log("update-alternatives --auto iptables 2>/dev/null || true")
+    cmd_to_log("update-alternatives --auto ip6tables 2>/dev/null || true")
+
     log("Post-upgrade: regenerating runtime configs via sync-settings")
     cmd_to_log("sync-settings || true")
 
@@ -559,11 +595,21 @@ def post_upgrade_fixups_trixie():
     # bullseye->trixie nftables-not-installed regression (2026-05-26).
     result = subprocess.run("nft list tables 2>/dev/null || true",
                             shell=True, capture_output=True, text=True)
-    for table in ["bridge broute", "bridge mangle", "inet tune"]:
+    for table in ["bridge mangle", "inet tune"]:
         if table in result.stdout:
             log("Post-upgrade: OK - %s present" % table)
         else:
             log("Post-upgrade: WARNING - %s missing" % table)
+    # bridge broute may be nft or ebtables-legacy (redirect target not in nf_tables)
+    if "bridge broute" in result.stdout:
+        log("Post-upgrade: OK - bridge broute present (nft)")
+    else:
+        ebt_result = subprocess.run("/sbin/ebtables-legacy -t broute -L 2>/dev/null || true",
+                                    shell=True, capture_output=True, text=True)
+        if "redirect" in ebt_result.stdout:
+            log("Post-upgrade: OK - bridge broute present (ebtables-legacy)")
+        else:
+            log("Post-upgrade: WARNING - bridge broute missing")
 
     log("Post-upgrade: refreshing PG collation metadata (glibc 2.36 -> 2.41 on trixie changes collation version)")
     # Ensure PostgreSQL is up before REFRESH. dpkg --configure / sync-settings can transition
@@ -640,6 +686,68 @@ def post_upgrade_fixups_trixie():
         cmd_to_log("shutdown -r +1 'Trixie upgrade complete - rebooting to activate kernel. Run shutdown -c to cancel.'")
 
     log("Post-upgrade: Trixie fixups complete")
+
+def disable_compromised_ca_certificates():
+    """
+    Disable eMudhra/emSign and Comodo AAA root certificates from the system
+    CA store. These roots were involved in the Oct 2026 eMudhra intermediate
+    CA compromise where 8 intermediate certificates had trivially weak
+    private keys, plus 8 Sectigo cross-signs via the AAA root.
+
+    This is idempotent — already-disabled entries (prefixed with !) are
+    skipped. Runs on every upgrade until a patched ca-certificates package
+    ships with the blacklist built in.
+    """
+    conf = "/etc/ca-certificates.conf"
+    if not os.path.exists(conf):
+        log("CA-cert fixup: %s not found, skipping" % conf)
+        return
+
+    compromised_roots = [
+        "mozilla/emSign_ECC_Root_CA_-_C3.crt",
+        "mozilla/emSign_ECC_Root_CA_-_G3.crt",
+        "mozilla/emSign_Root_CA_-_C1.crt",
+        "mozilla/emSign_Root_CA_-_G1.crt",
+        "mozilla/Comodo_AAA_Services_root.crt",
+    ]
+
+    try:
+        with open(conf, "r") as f:
+            lines = f.readlines()
+    except Exception as e:
+        log("CA-cert fixup: failed to read %s: %s" % (conf, e))
+        return
+
+    changed = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped in compromised_roots:
+            lines[i] = "!" + line
+            log("CA-cert fixup: disabled %s" % stripped)
+            changed = True
+
+    if not changed:
+        log("CA-cert fixup: no config changes needed (roots already disabled or absent)")
+    else:
+        try:
+            with open(conf, "w") as f:
+                f.writelines(lines)
+        except Exception as e:
+            log("CA-cert fixup: ERROR - failed to write %s: %s" % (conf, e))
+            return
+
+    log("CA-cert fixup: regenerating system CA bundle")
+    r = cmd_to_log("update-ca-certificates")
+    if r != 0:
+        log("CA-cert fixup: ERROR - update-ca-certificates returned %d" % r)
+
+    log("CA-cert fixup: syncing Java truststore")
+    cmd_to_log("touch /var/lib/ca-certificates-java/fresh 2>/dev/null || true")
+    r = cmd_to_log("dpkg-reconfigure ca-certificates-java 2>/dev/null")
+    if r != 0:
+        log("CA-cert fixup: WARNING - dpkg-reconfigure ca-certificates-java returned %d" % r)
+
+    log("CA-cert fixup: done")
 
 def protect_untangle_packages_from_autoremove():
     """
@@ -787,6 +895,9 @@ if bookworm_upgrade:
 elif trixie_upgrade:
     post_upgrade_fixups_trixie()
     log("")
+
+disable_compromised_ca_certificates()
+log("")
 
 clean()
 

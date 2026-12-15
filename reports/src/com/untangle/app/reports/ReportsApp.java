@@ -72,7 +72,7 @@ public class ReportsApp extends AppBase implements Reporting, HostnameLookup
     private static final String REPORTS_GOOGLE_CSV_BACKUP_SCRIPT = System.getProperty("uvm.bin.dir") + "/reports-google-backup-yesterdays-csv.py";
     private static final String REPORTS_LOG_DATA_SCRIPT = System.getProperty("uvm.bin.dir") + "/reports-log-data.py";
     private static final String REPORTS_GENERATE_FIXED_REPORTS_SCRIPT = System.getProperty("uvm.bin.dir") + "/reports-generate-fixed-reports.py";
-    private static final String REPORTS_RESTORE_DATA_SCRIPT = System.getProperty("uvm.bin.dir") + "/reports-restore-backup.sh";
+    private static final String REPORTS_RESTORE_DATA_SCRIPT = System.getProperty("uvm.bin.dir") + "/reports-restore-backup-pgdump.sh";
     private static final String REPORTS_DB_DRIVER_FILE = System.getProperty("uvm.conf.dir") + "/database-driver";
 
     private static final File CRON_FILE = new File("/etc/cron.daily/reports-cron");
@@ -1111,11 +1111,11 @@ public class ReportsApp extends AppBase implements Reporting, HostnameLookup
      */
     private int restoreData( FileItem item )
     {
-        if (!item.getName().endsWith(".gz")) {
-            throw new RuntimeException("Invalid file extension. Allowed: .gz");
+        if (!item.getName().endsWith(".pgdump")) {
+            throw new RuntimeException("Invalid file extension. Allowed: .pgdump");
         }
         try {
-            String filename = "/tmp/reports_restore_data.sql.gz";
+            String filename = "/tmp/reports_restore_data.pgdump";
             File file = new File(filename);
             if (file.exists())
                 file.delete();
@@ -1540,7 +1540,7 @@ public class ReportsApp extends AppBase implements Reporting, HostnameLookup
         @Override
         public Set<String> getAllowedExtensions()
         {
-            return Set.of("gz");
+            return Set.of("pgdump");
         }
 
         /**
@@ -1558,11 +1558,18 @@ public class ReportsApp extends AppBase implements Reporting, HostnameLookup
         @Override
         public String handleFile(FileItem fileItem, String argument) throws Exception
         {
-            int ret = restoreData(fileItem);
-            if ( ret == 0 ) {
-                return I18nUtil.marktr("Successfully restored data");
+            try {
+                int ret = restoreData(fileItem);
+
+                if ( ret == 0 ) {
+                    return I18nUtil.marktr("Successfully restored data");
+                } else {
+                    return I18nUtil.marktr("Error restoring data:") + " " + ret;
+                }
+                    
+            } catch ( Exception e ) {
+                return I18nUtil.marktr("Error restoring data:") + " " + e.toString();
             }
-            throw new RuntimeException(I18nUtil.marktr("Error restoring data:") + " exit code " + ret);
          }
     }
     

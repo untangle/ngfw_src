@@ -45,7 +45,7 @@ import com.untangle.uvm.network.generic.InterfaceStatusGeneric;
 import com.untangle.uvm.network.generic.NetworkSettingsGeneric;
 import com.untangle.uvm.servlet.DownloadHandler;
 import com.untangle.uvm.util.ObjectMatcher;
-import com.untangle.uvm.util.StringUtil;
+import com.untangle.uvm.util.SafeCheckValidationException;
 
 import org.apache.commons.lang3.SerializationUtils;
 import org.apache.commons.lang3.math.NumberUtils;
@@ -67,6 +67,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -675,7 +676,6 @@ public class NetworkManagerImpl implements NetworkManager
         status.setWan(intf.getIsWan());
         status.setInterfaceId(intf.getInterfaceId());
         populateTransferStats(status, intf);
-        populateMacVendor(status, intf);
         populateIpAddresses(status, intf);
         populateConnectionStatus(status, intf, deviceStatusList);
         populateGatewayAndDns(status, intf);
@@ -712,32 +712,6 @@ public class NetworkManagerImpl implements NetworkManager
     }
 
     /** 
-     * Adds vendor name based on MAC address to the InterfaceStatusGeneric object. 
-     * @param status InterfaceStatusGeneric
-     * @param intf InterfaceSettings
-     */
-    private void populateMacVendor(InterfaceStatusGeneric status, InterfaceSettings intf) {
-        try {
-            String vendor = null;
-            if(status.getMacAddress() != null) {
-                if (cachedMacAddrVendorList.containsKey(status.getMacAddress())) {
-                    vendor = cachedMacAddrVendorList.get(status.getMacAddress());
-                } else {
-                    vendor = UvmContextFactory.context()
-                                .deviceTable()
-                                .getMacVendorFromMacAddress(status.getMacAddress());
-                    if (!StringUtil.isEmpty(vendor)) {
-                        cachedMacAddrVendorList.put(status.getMacAddress(), vendor);
-                    }
-                }
-            }
-            status.setMacVendor(vendor);
-        } catch (Exception e) {
-            logger.warn("Unable to populate MAC vendor for interface {}", intf.getInterfaceId(), e);
-        }
-    }
-
-    /** 
      * Populates IPv4 and IPv6 addresses for the interface 
      * in InterfaceStatusGeneric using Status - INTERFACE_IP_ADDRESSES. 
      * @param status InterfaceStatusGeneric
@@ -770,7 +744,7 @@ public class NetworkManagerImpl implements NetworkManager
     }
 
     /** 
-     * Populates connection state (connected/offline), duplex, and speed. 
+     * Populates connection state (connected/offline), duplex, speed, and hardware vendor.
      * @param status InterfaceStatusGeneric
      * @param intf InterfaceSettings
      * @param deviceStatusList List<DeviceStatus>
@@ -786,6 +760,8 @@ public class NetworkManagerImpl implements NetworkManager
                     status.setConnected(isConnected);
                     status.setOffline(!isConnected);
                     status.setEthSpeed(ds.getMbit());
+                    // The API field name is retained, but interface vendor is the local PCI/USB hardware vendor.
+                    status.setMacVendor(ds.getVendor());
 
                     if (duplex == DuplexStatus.FULL_DUPLEX) status.setEthDuplex("full");
                     else if(duplex == DuplexStatus.HALF_DUPLEX) status.setEthDuplex("half");
@@ -3470,6 +3446,7 @@ public class NetworkManagerImpl implements NetworkManager
     {
         List<String> environment_variables = new ArrayList<>();
         List<String> suspiciousEntries = new ArrayList<>();
+        Set<String> normalizedKeys = new HashSet<>();
 
         // Allowed args
         Map<TroubleshootingCommands, Set<String>> allowedArgs =
@@ -3492,15 +3469,27 @@ public class NetworkManagerImpl implements NetworkManager
                 while (keys.hasNext()) {
                     String key = (String) keys.next();
                     String value = String.valueOf(arguments.get(key)).trim();
+                    String normalizedKey = key;
 
-                    validator.validate(command, key, value, allowedArgs, suspiciousEntries);
+                    // Accept the key emitted by the Vue packet test, but keep
+                    // TRACE_ARGUMENTS as the canonical script environment key.
+                    if (command == TroubleshootingCommands.TRACE && key.equals("TCPDUMP_ARGUMENTS")) {
+                        normalizedKey = "TRACE_ARGUMENTS";
+                    }
 
-                    environment_variables.add(key + "=" + value);
+                    // Do not let callers supply both the canonical key and its alias.
+                    if (!normalizedKeys.add(normalizedKey)) {
+                        throw new SafeCheckValidationException("Duplicate argument in troubleshooting request for " + command);
+                    }
+
+                    validator.validate(command, normalizedKey, value, allowedArgs, suspiciousEntries);
+
+                    environment_variables.add(normalizedKey + "=" + value);
                 }
             }
 
             if (!suspiciousEntries.isEmpty()) {
-                throw new RuntimeException("Blocked due to suspicious entries: " + suspiciousEntries);
+                throw new SafeCheckValidationException("Invalid arguments for troubleshooting command " + command);
             }
 
             return UvmContextFactory.context().execManager().execEvil(
@@ -3508,9 +3497,15 @@ public class NetworkManagerImpl implements NetworkManager
                     environment_variables.toArray(new String[0])
             );
 
+        } catch (SafeCheckValidationException ex) {
+            String rejectionDetails = suspiciousEntries.isEmpty()
+                    ? ex.getMessage()
+                    : String.join(", ", suspiciousEntries);
+            logger.warn("runTroubleshooting rejected invalid request for {}: {}", command, rejectionDetails);
+            throw ex;
         } catch (Exception ex) {
-            logger.warn("runTroubleshooting failed: ", ex);
-            return null;
+            logger.warn("runTroubleshooting failed for " + command, ex);
+            throw new RuntimeException("Unable to start troubleshooting test", ex);
         }
     }
 
@@ -3675,7 +3670,7 @@ public class NetworkManagerImpl implements NetworkManager
 
             // Reject unexpected args
             if (!allowedArgs.get(command).contains(key)) {
-                throw new RuntimeException("Unexpected argument for " + command + ": " + key);
+                throw new SafeCheckValidationException("Unexpected argument in troubleshooting request for " + command);
             }
 
             // Reject dangerous characters
@@ -3683,8 +3678,13 @@ public class NetworkManagerImpl implements NetworkManager
                 if (!traceSafeChars.matcher(value).matches()) {
                     suspiciousEntries.add("Illegal characters in TRACE_ARGUMENTS");
                 }
-            } else if (!safeChars.matcher(value).matches() && !key.equals("HOST_PORT") && !key.equals("HOST")) {
-                suspiciousEntries.add("Illegal characters in " + key + "=" + value);
+            } else if (!safeChars.matcher(value).matches()
+                    && !key.equals("HOST_PORT")
+                    && !key.equals("HOST")
+                    && !(command == TroubleshootingCommands.TRACE
+                        && key.equals("INTERFACE")
+                        && StringUtils.isBlank(value))) {
+                suspiciousEntries.add("Illegal characters in " + key);
             }
 
             switch (key) {
@@ -3695,7 +3695,7 @@ public class NetworkManagerImpl implements NetworkManager
                     break;
                 case "URL":
                     if (!urlPat.matcher(value).matches()) {
-                        suspiciousEntries.add("Invalid URL: " + value);
+                        suspiciousEntries.add("Invalid URL");
                     }
                     break;
                 case "HOST_PORT":
@@ -3707,13 +3707,13 @@ public class NetworkManagerImpl implements NetworkManager
                 case "MODE":
                     if (!Set.of("basic", "advanced")
                             .contains(value.toLowerCase(Locale.ROOT))) {
-                        suspiciousEntries.add("Invalid MODE: " + value);
+                        suspiciousEntries.add("Invalid MODE");
                     }
                     break;
                 case "PROTOCOL":
                     if (!Set.of("tcp", "udp", "icmp", "t", "u", "i")
                             .contains(value.toLowerCase(Locale.ROOT))) {
-                        suspiciousEntries.add("Invalid PROTOCOL: " + value);
+                        suspiciousEntries.add("Invalid PROTOCOL");
                     }
                     break;
                 case "INTERFACE":
@@ -3721,7 +3721,7 @@ public class NetworkManagerImpl implements NetworkManager
                     break;
                 case "FILENAME":
                     if (!pcapFilePat.matcher(value).matches()) {
-                        suspiciousEntries.add("Invalid .pcap filename: " + value);
+                        suspiciousEntries.add("Invalid .pcap filename");
                     }
                     break;
                 case "TRACE_ARGUMENTS":
@@ -3747,7 +3747,7 @@ public class NetworkManagerImpl implements NetworkManager
                     || ipv6Pat.matcher(value).matches();
 
             if (!valid) {
-                suspiciousEntries.add("Invalid host: " + value);
+                suspiciousEntries.add("Invalid host");
             }
         }
 
@@ -3764,10 +3764,10 @@ public class NetworkManagerImpl implements NetworkManager
             try {
                 int p = Integer.parseInt(value);
                 if (p < 1 || p > 65535) {
-                    suspiciousEntries.add("Invalid port: " + value);
+                    suspiciousEntries.add("Invalid port");
                 }
             } catch (Exception ex) {
-                suspiciousEntries.add("Non-numeric port: " + value);
+                suspiciousEntries.add("Non-numeric port");
             }
         }
 
@@ -3781,10 +3781,10 @@ public class NetworkManagerImpl implements NetworkManager
             try {
                 int t = Integer.parseInt(value);
                 if (t < 1 || t > 120) {
-                    suspiciousEntries.add("Invalid timeout: " + value);
+                    suspiciousEntries.add("Invalid timeout");
                 }
             } catch (Exception ex) {
-                suspiciousEntries.add("Non-numeric timeout: " + value);
+                suspiciousEntries.add("Non-numeric timeout");
             }
         }
 
@@ -3795,19 +3795,46 @@ public class NetworkManagerImpl implements NetworkManager
          * @param suspiciousEntries list to collect validation errors
          */
         private void validateInterface(String value, List<String> suspiciousEntries) {
+            // INTERFACE is unused by TRACE in Advanced mode and is optional in the shell script's Basic mode.
+            if (StringUtils.isBlank(value)) return;
+
             boolean found = false;
 
-            for (InterfaceSettings ni : networkSettings.getInterfaces()) {
-                if (ni.getSystemDev().equals(value)) {
-                    found = true;
-                    break;
+            if (value == null) {
+                suspiciousEntries.add("Invalid interface: null");
+                return;
+            }
+
+            List<InterfaceSettings> interfaces =
+                    networkSettings == null ? null : networkSettings.getInterfaces();
+            if (interfaces != null) {
+                for (InterfaceSettings ni : interfaces) {
+                    if (ni == null) continue;
+
+                    if (Objects.equals(ni.getSystemDev(), value)) {
+                        found = true;
+                        break;
+                    }
+
+                    // Bridge interfaces are exposed to troubleshooting by their symbolic
+                    // device name (for example, br.eth0). Accept only configured symbolic
+                    // names that are present as Linux bridge devices.
+                    if (Objects.equals(ni.getSymbolicDev(), value)
+                            && value.matches(INTERFACE_NAME_PATTERN)) {
+                        Path interfacePath = Paths.get("/sys/class/net", value);
+                        if (Files.isDirectory(interfacePath)
+                                && Files.isDirectory(interfacePath.resolve("bridge"))) {
+                            found = true;
+                            break;
+                        }
+                    }
                 }
             }
 
             if (value.equals("tun0")) found = true;
 
             if (!found) {
-                suspiciousEntries.add("Invalid interface: " + value);
+                suspiciousEntries.add("Invalid interface");
             }
         }
 
@@ -3825,7 +3852,7 @@ public class NetworkManagerImpl implements NetworkManager
                 String arg = parts[i];
 
                 if (forbiddenFlags.contains(arg)) {
-                    suspiciousEntries.add("Forbidden tcpdump flag: " + arg);
+                    suspiciousEntries.add("Forbidden tcpdump flag");
                     continue;
                 }
 
@@ -3833,7 +3860,7 @@ public class NetworkManagerImpl implements NetworkManager
 
                 if (numericFlags.contains(arg)) {
                     if (i + 1 >= parts.length || !parts[i + 1].matches("^\\d+$")) {
-                        suspiciousEntries.add("Invalid numeric param for " + arg);
+                        suspiciousEntries.add("Invalid numeric parameter for tcpdump flag " + arg);
                     }
                     i++;
                     continue;
@@ -3841,7 +3868,7 @@ public class NetworkManagerImpl implements NetworkManager
 
                 if (stringFlags.contains(arg)) {
                     if (i + 1 >= parts.length) {
-                        suspiciousEntries.add("Missing string param for " + arg);
+                        suspiciousEntries.add("Missing string parameter for tcpdump flag " + arg);
                     }
                     i++;
                     continue;
@@ -3858,12 +3885,12 @@ public class NetworkManagerImpl implements NetworkManager
                 // BPF filter allowlist
                 if (!arg.startsWith("-")) {
                     if (!arg.matches("^(host|net|port)\\s*[A-Za-z0-9./]+$")) {
-                        suspiciousEntries.add("Invalid BPF filter: " + arg);
+                        suspiciousEntries.add("Invalid BPF filter");
                     }
                     continue;
                 }
 
-                suspiciousEntries.add("Unknown flag: " + arg);
+                suspiciousEntries.add("Unknown tcpdump flag");
             }
         }
     }

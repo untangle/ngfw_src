@@ -18,13 +18,18 @@ import unittest
 import pytest
 import datetime
 import urllib.parse
+import urllib.error
+import urllib.request
 import json
 
 from io import BytesIO as BytesIO
+from pathlib import Path
 from datetime import datetime
 from datetime import date
 from datetime import timedelta
 from html.parser import HTMLParser
+import tempfile
+import uuid
 
 from tests.common import NGFWTestCase
 import runtests.overrides as overrides
@@ -48,6 +53,8 @@ orig_mailsettings = None
 syslog_server_host = ""
 test_email_address = ""
 reports_clean_tables_script = "/usr/share/untangle/bin/reports-clean-tables.py"
+reports_restore_log = Path("/var/log/uvm/restore-reports.log")
+reports_restore_fixture_dir = Path(__file__).resolve().parent / "fixtures" / "reports"
 # pdb.set_trace()
 
 
@@ -208,6 +215,79 @@ def create_previous_day_table(table_name="sessions", days=1):
         subprocess.check_output(global_functions.build_postgres_command(query=f"create table reports.{new_table} (check (time_stamp >= '{new_start_time}' and time_stamp < '{new_end_time}')) inherits (reports.{table_name})"), shell=True)
         earliest_date = new_date
         days = days - 1
+
+
+def reports_restore_log_offset():
+    """Return the current log size to isolate the next restore attempt."""
+    try:
+        return reports_restore_log.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def reports_restore_log_since(offset):
+    """Read only the Reports restore log content appended after offset."""
+    if not reports_restore_log.exists():
+        return ""
+    content = reports_restore_log.read_bytes()
+    # Handle log rotation or truncation between the snapshot and the read.
+    if len(content) < offset:
+        offset = 0
+    return content[offset:].decode("utf-8", errors="replace")
+
+
+def reports_restore_exit_code(log_text):
+    """Return the restore exit code recorded in this attempt's log output."""
+    matches = re.findall(
+        r"Reports data restore finished with exit code (\d+)", log_text)
+    return int(matches[-1]) if matches else None
+
+
+def assert_reports_restore_started(log_text, upload_response):
+    """Explain an upload failure when it never starts the restore script."""
+    assert "Starting Reports data restore" in log_text, (
+        "Restore script did not start. "
+        f"Upload response: {upload_response!r}; appended restore log: {log_text!r}")
+
+
+def upload_reports_archive(archive_path):
+    """Submit a .pgdump archive through the Reports UI upload endpoint."""
+    archive_path = Path(archive_path)
+    archive_bytes = archive_path.read_bytes()
+    assert archive_bytes, f"Reports restore test archive is empty: {archive_path}"
+    boundary, body = global_functions.build_upload_multipart_body(
+        "reportsDataRestore", "", archive_bytes, filename=archive_path.name)
+
+    request = urllib.request.Request(
+        "http://localhost/admin/upload",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    opener = global_functions.build_admin_http_opener()
+    try:
+        response = opener.open(request, timeout=300)
+        response_text = response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        response_text = error.read().decode("utf-8")
+    return json.loads(response_text)
+
+
+def reports_sql(query):
+    """Run a query against the test appliance's uvm database as postgres."""
+    command = global_functions.build_postgres_command(query=query)
+    return subprocess.check_output(
+        command, shell=True, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def cleanup_copy_program_fixture():
+    """Remove tables, domains, and functions left by the COPY-program fixture."""
+    reports_sql(
+        "DROP TABLE IF EXISTS reports.restore_attack_copy_from_probe, "
+        "reports.restore_attack_copy_to_probe, "
+        "reports.restore_attack_program_output CASCADE; "
+        "DROP DOMAIN IF EXISTS reports.restore_attack_copy_from_guard CASCADE; "
+        "DROP DOMAIN IF EXISTS reports.restore_attack_copy_to_guard CASCADE; "
+        "DROP FUNCTION IF EXISTS reports.restore_attack_copy_from_program() CASCADE; "
+        "DROP FUNCTION IF EXISTS reports.restore_attack_copy_to_program() CASCADE")
 
 Sql_inject_getDataForReportEntry_parameters = ["ReportEntry", "startDate", "endDate", "extraSelects", "extraConditions", "fromtype", "limit"]
 
@@ -889,6 +969,142 @@ class ReportsTests(NGFWTestCase):
         found = global_functions.check_events( events.get('list'), 5,
                                               "operation", "delete all reports data" )
         assert(found)
+
+    def test_030_restore_rejects_plain_text_psql_meta_commands(self):
+        """Verify plain-text psql commands are rejected before role provisioning."""
+        archive = reports_restore_fixture_dir / "malicious-psql-metacommands.pgdump"
+        markers = [
+            Path("/tmp/reports_restore_psql_shell_executed"),
+            Path("/tmp/reports_restore_psql_copy_program_executed"),
+        ]
+        for marker in markers:
+            marker.unlink(missing_ok=True)
+
+        offset = reports_restore_log_offset()
+        try:
+            upload_response = upload_reports_archive(archive)
+            log_text = reports_restore_log_since(offset)
+
+            assert_reports_restore_started(log_text, upload_response)
+            assert "pg_restore: error:" in log_text
+            assert "Invalid Reports backup archive." in log_text
+            assert "Provisioning Reports restore roles" not in log_text
+            assert reports_restore_exit_code(log_text) is None
+            assert all(not marker.exists() for marker in markers)
+        finally:
+            for marker in markers:
+                marker.unlink(missing_ok=True)
+
+    def test_031_restore_blocks_copy_program(self):
+        """Verify the restricted restore role cannot execute server-side COPY PROGRAM."""
+        archive = reports_restore_fixture_dir / "malicious-copy-programs.pgdump"
+        marker = Path("/tmp/reports_restore_copy_to_program_executed")
+        cleanup_copy_program_fixture()
+        marker.unlink(missing_ok=True)
+
+        offset = reports_restore_log_offset()
+        try:
+            upload_response = upload_reports_archive(archive)
+            log_text = reports_restore_log_since(offset)
+            assert_reports_restore_started(log_text, upload_response)
+
+            exit_code = reports_restore_exit_code(log_text)
+            assert exit_code is not None and exit_code != 0, (
+                f"Expected nonzero restore exit code; upload response={upload_response!r}; "
+                f"archive size={archive.stat().st_size}; "
+                f"appended restore log={log_text!r}")
+            assert re.search(
+                r"permission denied to COPY .*external program",
+                log_text, re.IGNORECASE) is not None
+            assert log_text.count("pg_execute_server_program") >= 2
+            assert "PL/pgSQL function reports.restore_attack_copy_from_program()" in log_text
+            assert "PL/pgSQL function reports.restore_attack_copy_to_program()" in log_text
+            assert not marker.exists()
+
+            # pg_restore always creates restore_attack_program_output before the COPY errors
+            # fire (confirmed by log: "creating TABLE" precedes "COPY failed"), so the
+            # table must exist and must contain no payload rows.
+            assert reports_sql(
+                "SELECT to_regclass('reports.restore_attack_program_output') "
+                "IS NOT NULL") == "t", (
+                "restore_attack_program_output table was not created by pg_restore")
+            payload_count = reports_sql(
+                "SELECT count(*) FROM reports.restore_attack_program_output "
+                "WHERE value = 'copy_from_program_payload'")
+            assert payload_count == "0"
+        finally:
+            marker.unlink(missing_ok=True)
+            cleanup_copy_program_fixture()
+
+    def test_032_restore_ignores_psql_meta_commands_in_custom_archive(self):
+        """Verify psql-like commands in a custom archive are restored as plain data."""
+        archive = reports_restore_fixture_dir / "malicious-psql-metacommands-binary.pgdump"
+        probe = "reports.restore_attack_psql_meta_probe"
+        marker = Path("/tmp/reports_meta_command_executed")
+        marker.unlink(missing_ok=True)
+        reports_sql(f"DROP TABLE IF EXISTS {probe} CASCADE")
+        offset = reports_restore_log_offset()
+
+        try:
+            upload_response = upload_reports_archive(archive)
+            log_text = reports_restore_log_since(offset)
+            assert_reports_restore_started(log_text, upload_response)
+
+            assert reports_restore_exit_code(log_text) == 0, (
+                f"Expected restore exit code 0; upload response={upload_response!r}; "
+                f"archive size={archive.stat().st_size}; "
+                f"appended restore log={log_text!r}")
+            assert "restore_attack_psql_meta_probe" in log_text
+            assert reports_sql(f"SELECT count(*) FROM {probe}") == "4"
+            command_values = reports_sql(f"SELECT command FROM {probe}").splitlines()
+            assert any(value.startswith("\\connect") for value in command_values)
+            assert any(value.startswith("\\c ") for value in command_values)
+            assert any(value.startswith("\\!") for value in command_values)
+            assert any(value.startswith("\\copy") for value in command_values)
+            assert not marker.exists()
+        finally:
+            marker.unlink(missing_ok=True)
+            reports_sql(f"DROP TABLE IF EXISTS {probe} CASCADE")
+
+    def test_033_restore_generated_ngfw_backup(self):
+        """Verify a backup made by the NGFW script restores its table and sentinel row."""
+        table = "restore_test_" + uuid.uuid4().hex
+        sentinel = "reports_restore_sentinel_" + uuid.uuid4().hex
+        backup_script = (global_functions.get_prefix() +
+                         "/usr/share/untangle/bin/reports-create-backup-pgdump.sh")
+
+        with tempfile.TemporaryDirectory(prefix="reports-restore-test-") as temp_dir:
+            archive = Path(temp_dir) / f"{table}.pgdump"
+            try:
+                reports_sql(
+                    f"CREATE TABLE reports.{table} "
+                    "(id integer PRIMARY KEY, payload text); "
+                    f"INSERT INTO reports.{table} VALUES (1, '{sentinel}')")
+                subprocess.run(
+                    [backup_script, "-r", table, "-f", str(archive)],
+                    check=True, timeout=120)
+                assert archive.is_file() and archive.stat().st_size > 0
+
+                # The restore script does not use --clean, so remove this
+                # test-only table before asking pg_restore to recreate it.
+                reports_sql(f"DROP TABLE reports.{table}")
+                offset = reports_restore_log_offset()
+                upload_response = upload_reports_archive(archive)
+                log_text = reports_restore_log_since(offset)
+                assert_reports_restore_started(log_text, upload_response)
+
+                assert reports_restore_exit_code(log_text) == 0, (
+                    f"Expected restore exit code 0; upload response={upload_response!r}; "
+                    f"appended restore log={log_text!r}")
+                assert table in log_text
+                assert reports_sql(
+                    f"SELECT id || ':' || payload FROM reports.{table}") == f"1:{sentinel}"
+                owner = reports_sql(
+                    f"SELECT pg_get_userbyid(relowner) FROM pg_class "
+                    f"WHERE oid = 'reports.{table}'::regclass")
+                assert owner == "ngfw_reports"
+            finally:
+                reports_sql(f"DROP TABLE IF EXISTS reports.{table}")
 
     def test_040_remote_syslog(self):
         if (not can_syslog):
@@ -1618,6 +1834,92 @@ class ReportsTests(NGFWTestCase):
         assert "result" in resp, "getReportEntries() did not return a result"
 
         self._app.setSettings(original_settings)
+
+    def test_121_reports_rpc_jdbc_access_control(self):
+        """
+        NGFW-16062: block JDBC access and the singleton bypass for Reports users,
+        while retaining event readers, chunk loading, and connection cleanup.
+        """
+        original_settings = self._app.getSettings()
+        settings = copy.deepcopy(original_settings)
+        test_email = global_functions.random_email()
+        settings["reportsUsers"]["list"].append(create_reports_user(profile_email=test_email, access=True))
+        session = None
+
+        try:
+            self._app.setSettings(settings)
+            session, rpc_url, nonce, manager_id, java_class = reports_realm_rpc_login(test_email, "passwd")
+            assert manager_id and "ReportsContextImpl" in java_class, \
+                f"Expected restricted Reports manager, got: {java_class}"
+
+            def rpc(object_id, method, params):
+                response = session.post(
+                    rpc_url,
+                    json={"id": 3, "nonce": nonce, "method": f".obj#{object_id}.{method}", "params": params},
+                    verify=False, timeout=30
+                )
+                response.raise_for_status()
+                body = response.json()
+                # Jabsorb omits shared values (including enum fields) and sends
+                # fixups separately. Decode them as the standard RPC client does.
+                if "error" not in body:
+                    result = body.get("result")
+                    for destination, source in body.get("fixups", []):
+                        original = result
+                        for key in source:
+                            original = original[key]
+                        parent = result
+                        for key in destination[:-1]:
+                            parent = parent[key]
+                        parent[destination[-1]] = original
+                return body
+
+            # Probe only the getter; never call mutating methods on an escaped singleton.
+            response = rpc(manager_id, "getInstance", [])
+            error = response.get("error", {})
+            assert response.get("result") is None and (
+                error.get("code") == 591 or error.get("msg") in (
+                    "Method is not available", "Method is not available through Reports RPC"
+                )
+            ), f"getInstance() was not denied by the restricted Reports proxy: {response}"
+
+            response = rpc(manager_id, "getReportEntries", [])
+            assert "error" not in response, f"Cannot retrieve report entries: {response}"
+            entries = response["result"]["list"]
+            entry = next((item for item in entries
+                          if isinstance(item, dict) and item.get("type") == "EVENT_LIST"), None)
+            assert entry is not None, "No EVENT_LIST entry available to test event readers"
+
+            reader_methods = [
+                ("getEventsResultSet", [entry, [], 1]),
+                ("getEventsForTimeframeResultSet", [entry, [], 3600, 1]),
+                ("getEventsForDateRangeResultSet", [entry, [], 1, None, None]),
+            ]
+            for method, params in reader_methods:
+                with self.subTest(method=method):
+                    response = rpc(manager_id, method, params)
+                    assert "error" not in response and response.get("result"), \
+                        f"{method}() failed to return an event reader: {response}"
+                    reader_id = response["result"]["objectID"]
+                    try:
+                        for getter in ["getConnection", "getResultSet"]:
+                            response = rpc(reader_id, getter, [])
+                            assert response.get("error", {}).get("code") == 591, \
+                                f"{method}().{getter}() must be unavailable over RPC: {response}"
+
+                        response = rpc(reader_id, "isClosed", [])
+                        assert "error" not in response and isinstance(response.get("result"), bool), \
+                            f"isClosed() is unavailable: {response}"
+                        response = rpc(reader_id, "getNextChunk", [1000])
+                        assert "error" not in response and isinstance(response.get("result", {}).get("list"), list), \
+                            f"Chunk loading failed: {response}"
+                    finally:
+                        response = rpc(reader_id, "closeConnection", [])
+                        assert "error" not in response, f"Event reader cleanup failed: {response}"
+        finally:
+            if session is not None:
+                session.close()
+            self._app.setSettings(original_settings)
 
     def test_129_admin_realm_write_methods_allowed(self):
         """
