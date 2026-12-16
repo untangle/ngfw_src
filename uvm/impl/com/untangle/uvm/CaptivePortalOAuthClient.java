@@ -166,7 +166,11 @@ final class CaptivePortalOAuthClient
             int status = connection.getResponseCode();
             if (status != 200) {
                 String code = status == 400 || status == 401 ? readErrorCode(connection, stage) : null;
-                throw new ExchangeFailure(stage + ": HTTP " + status + (code == null ? "" : " (" + code + ")"));
+                String reason = stage + ": HTTP " + status + (code == null ? "" : " (" + code + ")");
+                if (form != null && (status == 401 || "invalid_client".equals(code))) {
+                    reason += ". Verify that Client ID and Client Secret are correctly configured";
+                }
+                throw new ExchangeFailure(reason);
             }
             JSONObject response = readResponse(connection.getInputStream(), MAX_RESPONSE_BYTES, stage);
             if (response.has("error")) {

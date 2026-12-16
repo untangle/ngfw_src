@@ -1091,7 +1091,7 @@ Ext.define('Ung.config.administration.MainController', {
                     return;
                 }
                 Ext.Msg.confirm('Import'.t(),
-                    'Import new Captive Portal Google OAuth credentials? Changes take effect when you save Administration settings.'.t(),
+                    'Import new Captive Portal Google OAuth credentials?'.t(),
                     function (choice) {
                         if (choice !== 'yes' || Util.isDestroyed(v, vm)) { return; }
                         vm.set('adminSettings.cpOAuthClientId', credentials.clientId);
