@@ -1719,28 +1719,28 @@ class WebFilterTests(WebFilterBaseTests):
     def test_010_0000_rule_condition_web_filter_response_file_name(self):
         "test WEB_FILTER_RESPONSE_FILE_NAME"
         self.rule_add("WEB_FILTER_RESPONSE_FILE_NAME","*zip*")
-        result = self.get_web_request_results(url="http://test.untangle.com/download.php?file=5MB.zip", expected="blockpage")
+        result = self.get_web_request_results(url="http://10.112.56.226/download.php?file=5MB.zip", expected="blockpage")
         self.rules_clear()
         assert (result == 0)
 
     def test_010_0000_rule_condition_web_filter_response_file_name_inverse(self):
         "test WEB_FILTER_RESPONSE_FILE_NAME inverse"
         self.rule_add("WEB_FILTER_RESPONSE_FILE_NAME","*test/*")
-        result = self.get_web_request_results(url="http://test.untangle.com/download.php?file=testPage1.html", expected="text123")
+        result = self.get_web_request_results(url="http://10.112.56.226/download.php?file=testPage1.html", expected="text123")
         self.rules_clear()
         assert (result == 0)
 
     def test_010_0000_rule_condition_web_filter_response_file_extension(self):
         "test WEB_FILTER_RESPONSE_FILE_EXTENSION"
         self.rule_add("WEB_FILTER_RESPONSE_FILE_EXTENSION","zip")
-        result = self.get_web_request_results(url="http://test.untangle.com/download.php?file=5MB.zip", expected="blockpage")
+        result = self.get_web_request_results(url="http://10.112.56.226/download.php?file=5MB.zip", expected="blockpage")
         self.rules_clear()
         assert (result == 0)
 
     def test_010_0000_rule_condition_web_filter_response_file_extension_inverse(self):
         "test WEB_FILTER_RESPONSE_FILE_EXTENSION inverse"
         self.rule_add("WEB_FILTER_RESPONSE_FILE_EXTENSION","zip")
-        result = self.get_web_request_results(url="http://test.untangle.com/download.php?file=testPage1.html", expected="text123")
+        result = self.get_web_request_results(url="http://10.112.56.226/download.php?file=testPage1.html", expected="text123")
         self.rules_clear()
         assert (result == 0)
 
