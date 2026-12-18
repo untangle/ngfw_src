@@ -183,8 +183,8 @@ Ext.define('Ung.config.administration.view.Google', {
             vertical: true,
             bind: '{adminSettings.cpOAuthCredentialMode}',
             items: [
-                { boxLabel: '<strong>' + 'Default OAuth Credentials'.t() + '</strong>', inputValue: 'DEFAULT' },
-                { boxLabel: '<strong>' + 'Custom OAuth Credentials'.t() + '</strong>', inputValue: 'CUSTOM' }
+                { boxLabel: '<strong>' + 'Default'.t() + '</strong>', inputValue: 'DEFAULT' },
+                { boxLabel: '<strong>' + 'Custom'.t() + '</strong>', inputValue: 'CUSTOM' }
             ]
         }, {
             xtype: 'fieldset',
@@ -195,7 +195,8 @@ Ext.define('Ung.config.administration.view.Google', {
             },
             defaults: {
                 labelWidth: 200,
-                labelAlign: 'right'
+                labelAlign: 'left',
+                labelStyle: 'padding-left: 125px;'
             },
             items: [{
                 xtype: 'textfield',
@@ -214,9 +215,13 @@ Ext.define('Ung.config.administration.view.Google', {
                 fieldLabel: 'Client Secret'.t(),
                 margin: '0 0 10 0',
                 layout: { type: 'hbox', align: 'top' },
+                bind: {
+                    disabled: '{adminSettings.cpOAuthCredentialMode !== "CUSTOM"}'
+                },
                 items: [{
                     xtype: 'displayfield',
                     width: 280,
+                    fieldStyle: 'min-height: 0;',
                     renderer: Ext.String.htmlEncode,
                     bind: {
                         value: '{cpOauthSecretDisplay}',
@@ -300,8 +305,9 @@ Ext.define('Ung.config.administration.view.Google', {
                     }
                 }]
             }, {
-                xtype: 'container',
-                margin: '0 0 10 200',
+                xtype: 'fieldcontainer',
+                hideEmptyLabel: false,
+                margin: '0 0 10 0',
                 layout: 'hbox',
                 defaults: {
                     xtype: 'button',
