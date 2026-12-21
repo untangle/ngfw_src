@@ -18,9 +18,11 @@ import java.io.File;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.LogManager;
 
+import com.untangle.uvm.AdminManager;
 import com.untangle.uvm.ExecManagerResult;
 import com.untangle.uvm.HookCallback;
 import com.untangle.uvm.OAuthDomain;
+import com.untangle.uvm.UvmContext;
 import com.untangle.uvm.UvmContextFactory;
 import com.untangle.app.captive_portal.CaptivePortalSettings.AuthenticationType;
 import com.untangle.uvm.BrandingManager;
@@ -805,6 +807,45 @@ public class CaptivePortalApp extends AppBase
         logger.info("Google OAuth success " + address.getHostAddress().toString());
 
         return (0);
+    }
+
+    /**
+     * Return the Google credential source without exposing client secrets.
+     * @return Captive Portal Google credential mode and public client ID.
+     */
+    public Map<String, String> getGoogleOAuthConfig()
+    {
+        return getGoogleOAuthAdminManager().getCaptivePortalOAuthConfig();
+    }
+
+    /**
+     * Retrieve the verified Google identity for the Custom authentication flow.
+     * @param authorizationCode Code forwarded by the existing auth relay.
+     * @return A verified email for googleLogin or a sanitized error.
+     */
+    public Map<String, String> getGoogleOAuthEmail(String authorizationCode)
+    {
+        CaptivePortalSettings settings = captureSettings;
+        AuthenticationType authenticationType = settings == null ? null : settings.getAuthenticationType();
+        if (authenticationType != AuthenticationType.GOOGLE && authenticationType != AuthenticationType.ANY_OAUTH) {
+            throw new IllegalStateException("Google authentication is not enabled.");
+        }
+        return getGoogleOAuthAdminManager().getCaptivePortalOAuthEmail(authorizationCode);
+    }
+
+    /**
+     * Gets the administration service needed for Google OAuth.
+     * @return the available administration manager
+     * @throws IllegalStateException if the administration service is unavailable
+     */
+    private AdminManager getGoogleOAuthAdminManager() throws IllegalStateException
+    {
+        UvmContext context = UvmContextFactory.context();
+        AdminManager manager = context == null ? null : context.adminManager();
+        if (manager == null) {
+            throw new IllegalStateException("Google authentication service is unavailable.");
+        }
+        return manager;
     }
 
     /**
