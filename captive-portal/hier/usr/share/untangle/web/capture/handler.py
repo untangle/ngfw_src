@@ -26,7 +26,7 @@ OAUTH_PROVIDERS = {
     "GOOGLE": {
         "platform": "365238258169-6k7k0ett96gv2c8392b9e1gd602i88sr.apps.googleusercontent.com",
         "method": "googleLogin",
-        "uri": "https://accounts.google.com/o/oauth2/v2/auth?client_id=365238258169-6k7k0ett96gv2c8392b9e1gd602i88sr.apps.googleusercontent.com&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=email&state=$.GoogleState.$"
+        "uri": "https://accounts.google.com/o/oauth2/v2/auth?client_id=$.GoogleClientId.$&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=email&state=$.GoogleState.$"
     },
     "MICROSOFT": {
         "platform": "f8285e96-b240-4036-8ea5-f37cf6b981bb",
@@ -44,6 +44,9 @@ OAUTH_PROVIDERS = {
 #mod_python.session.application_path /
 
 PSOCookieSession_Path = "/"
+_LOGIN_FAILURE_PAGE = "<HTML><HEAD><TITLE>Login Failure</TITLE></HEAD><BODY><H1>{}</H1></BODY></HTML>"
+_CAPTURE_CONFIGURATION_ERROR = ("<html><head><title>Captive Portal Error</title></head>"
+                                "<body><h2>Invalid Captive Portal configuration</h2></body></html>")
 
 class HandlerCookie:
     cookie_key = "__ngfwcp"
@@ -105,48 +108,84 @@ def index(req):
     # load the configuration data
     appid = args['APPID']
     captureSettings = _load_capture_settings(req,appid)
+    if not isinstance(captureSettings, dict):
+        return _CAPTURE_CONFIGURATION_ERROR
     captureApp = None
 
     authcode = args['AUTHCODE']
-    authmode = args['AUTHMODE']
+    authenticationType = captureSettings.get("authenticationType")
+    authmode = authenticationType if args['AUTHMODE'] == "Empty" else args['AUTHMODE']
+    custom_google = False
+
+    if (authenticationType in ("GOOGLE", "ANY_OAUTH") and authmode == "GOOGLE"
+            and (authcode != "Empty" or "ERROR" in args)):
+        try:
+            captureApp = _load_rpc_manager(appid)
+            custom_google = _get_google_oauth_config(captureApp)["credentialMode"] == "CUSTOM"
+        except Exception:
+            return _google_oauth_failure(req)
+        if custom_google and "ERROR" in args:
+            return _google_oauth_failure(req)
 
     if (authcode != "Empty"):
-        authenticationType = captureSettings.get("authenticationType")
         uri_base = None
         if authenticationType in list(OAUTH_PROVIDERS.keys()):
-            if authmode == "Empty":
-                authmode = authenticationType
-            ut = Uvm().getUvmContext().uriManager().getUriTranslationByHost("auth-relay.edge.arista.com")
-            port = ""
-            if ut['port'] != -1:
-                ut['port'] = ":" + str(ut['port'])
-            uri_base = ut['scheme'] + '://' + ut['host'] + port + "/cgi-bin/getClientToken?authPlatform={authPlatform}&authCode={authCode}&authRelay=true"
-
             alt_raw = None
-            if authmode in OAUTH_PROVIDERS and OAUTH_PROVIDERS[authmode] is not None and OAUTH_PROVIDERS[authmode]["platform"] is not None:
-                # Call the relay server with the authcode that was returned to the client
-                # This will confirm the user is actually authenticated and return the email address
-                alt_res = urllib.request.urlopen(str(urlparse(uri_base.format(authPlatform=OAUTH_PROVIDERS[authmode]["platform"], authCode=authcode)).geturl()))
-                alt_raw = alt_res.read().decode()
+            if custom_google:
+                try:
+                    address = req.get_remote_host(apache.REMOTE_NOLOOKUP, None)
+                    if not isinstance(address, str) or not address.strip():
+                        return _google_oauth_failure(req, "Client address is unavailable.")
+                    result = captureApp.getGoogleOAuthEmail(urllib.parse.unquote_plus(authcode))
+                    if not isinstance(result, dict):
+                        return _google_oauth_failure(req)
+                    if "map" in result and "error" not in result:
+                        if result.keys() - {"map", "javaClass"} or not isinstance(result["map"], dict):
+                            return _google_oauth_failure(req)
+                        result = result["map"]
+                    if "error" in result:
+                        return _google_oauth_failure(req, result["error"])
+                    alt_raw = result.get("email")
+                    if result.keys() != {"email"} or not isinstance(alt_raw, str) or not alt_raw.strip():
+                        return _google_oauth_failure(req)
+                except Exception:
+                    return _google_oauth_failure(req)
+            else:
+                ut = Uvm().getUvmContext().uriManager().getUriTranslationByHost("auth-relay.edge.arista.com")
+                port = ""
+                if ut['port'] != -1:
+                    ut['port'] = ":" + str(ut['port'])
+                uri_base = ut['scheme'] + '://' + ut['host'] + port + "/cgi-bin/getClientToken?authPlatform={authPlatform}&authCode={authCode}&authRelay=true"
 
-            if (alt_raw is None or "ERROR:" in alt_raw):
+                if authmode in OAUTH_PROVIDERS and OAUTH_PROVIDERS[authmode] is not None and OAUTH_PROVIDERS[authmode]["platform"] is not None:
+                    # Call the relay server with the authcode that was returned to the client
+                    # This will confirm the user is actually authenticated and return the email address
+                    alt_res = urllib.request.urlopen(str(urlparse(uri_base.format(authPlatform=OAUTH_PROVIDERS[authmode]["platform"], authCode=authcode)).geturl()))
+                    alt_raw = alt_res.read().decode()
+
+            if not custom_google and (alt_raw is None or "ERROR:" in alt_raw):
                 ## Authentication failure.
                 if alt_raw is None:
                     alt_raw = f"Unknown authmode: {authmode}"
-                page = f"<HTML><HEAD><TITLE>Login Failure</TITLE></HEAD><BODY><H1>{alt_raw}</H1></BODY></HTML>"
-                return(page)
+                return _LOGIN_FAILURE_PAGE.format(alt_raw)
 
             nonce = args['NONCE']
             host = args['HOST']
             uri = args['URI']
             raw = urllib.parse.unquote(uri)
-            address = req.get_remote_host(apache.REMOTE_NOLOOKUP,None)
-            if captureApp == None:
-                captureApp = _load_rpc_manager(appid)
-
-            # Notify app of authentication success
-            loginMethod=getattr(captureApp,OAUTH_PROVIDERS[authmode]["method"])
-            loginMethod(address, alt_raw)
+            if custom_google:
+                try:
+                    login_result = captureApp.googleLogin(address, alt_raw)
+                    if type(login_result) is not int or login_result != 0:
+                        return _google_oauth_failure(req)
+                except Exception:
+                    return _google_oauth_failure(req)
+            else:
+                address = req.get_remote_host(apache.REMOTE_NOLOOKUP,None)
+                if captureApp == None:
+                    captureApp = _load_rpc_manager(appid)
+                loginMethod=getattr(captureApp,OAUTH_PROVIDERS[authmode]["method"])
+                loginMethod(address, alt_raw)
 
             redirectUrl = captureSettings.get('redirectUrl')
             if (redirectUrl != None and len(redirectUrl) != 0 and (not redirectUrl.isspace())):
@@ -314,6 +353,8 @@ def infopost(req,method,nonce,appid,host,uri,agree=b'empty'):
 
     # load the app settings
     captureSettings = _load_capture_settings(req,appid)
+    if not isinstance(captureSettings, dict):
+        return _CAPTURE_CONFIGURATION_ERROR
 
     args = {}
     args['METHOD'] = method
@@ -321,9 +362,6 @@ def infopost(req,method,nonce,appid,host,uri,agree=b'empty'):
     args['APPID'] = appid
     args['HOST'] = host
     args['URI'] = uri
-
-    # setup the uvm and app objects so we can make the RPC call
-    captureApp = _load_rpc_manager(appid)
 
     if agree != "agree":
         page = _generate_page(req,captureSettings,args, _("You must enable the checkbox above to continue.") )
@@ -335,13 +373,17 @@ def infopost(req,method,nonce,appid,host,uri,agree=b'empty'):
             page = _generate_page(req,captureSettings,args,"",page=None,template_name="pickpage.html")
         else:
             target = _generate_page(req,captureSettings,args,"",OAUTH_PROVIDERS[authentication_type]["uri"])
-            req.log_error(f"handler.py: target={target}")
+            if target == _CAPTURE_CONFIGURATION_ERROR:
+                return target
+            if authentication_type == "GOOGLE" and not target.startswith("https://accounts.google.com/o/oauth2/v2/auth?"):
+                return target
             util.redirect(req, target)
             return
     else:
         # No authentication, just agree
 
         # call the app to authenticate the user
+        captureApp = _load_rpc_manager(appid)
         authResult = captureApp.userActivate(address,agree)
 
         # on successful login redirect to the redirectUrl if not empty
@@ -382,8 +424,7 @@ def _generate_page(req,captureSettings,args,extra='',page=None,template_name=Non
                 # name = req.filename[:req.filename.rindex('/')] + "/infopage.html"
                 template_name = "infopage.html"
             else:
-                page = "<html><head><title>Captive Portal Error</title></head><body><h2>Invalid Captive Portal configuration</h2></body></html>"
-                return(page)
+                return _CAPTURE_CONFIGURATION_ERROR
 
         path = req.filename[:req.filename.rindex('/')]
         template_file_name = f"{path}/{template_name}"
@@ -430,9 +471,19 @@ def _generate_page(req,captureSettings,args,extra='',page=None,template_name=Non
             page = _replace_marker(page,'$.AgreeText.$', '')
             page = _replace_marker(page,'$.AgreeBox.$','hidden')
 
-    if captureSettings.get("authenticationType") in list(OAUTH_PROVIDERS.keys()):
-        uvmContext = Uvm().getUvmContext()
-        networkSettings = uvmContext.networkManager().getNetworkSettings()
+    google_template = OAUTH_PROVIDERS["GOOGLE"]["uri"]
+    google_redirect = page == google_template
+    provider_picker = template_name == "pickpage.html"
+    if google_redirect or provider_picker or page == OAUTH_PROVIDERS["MICROSOFT"]["uri"]:
+        try:
+            uvmContext = Uvm().getUvmContext()
+            networkSettings = uvmContext.networkManager().getNetworkSettings()
+            relay_uri = uvmContext.uriManager().getUri("https://auth-relay.edge.arista.com/callback.php")
+        except Exception:
+            networkSettings = relay_uri = None
+        if not isinstance(networkSettings, dict) or not isinstance(relay_uri, str) or not relay_uri.strip():
+            req.log_error("handler.py: Captive Portal OAuth redirect configuration is unavailable.")
+            return _CAPTURE_CONFIGURATION_ERROR
 
         port = None
 
@@ -452,10 +503,32 @@ def _generate_page(req,captureSettings,args,extra='',page=None,template_name=Non
 
         target = f"{schema}{req.hostname}{port}/capture/handler.py/index?nonce={args['NONCE']}&method={args['METHOD']}&appid={args['APPID']}&host={args['HOST']}&uri={args['URI']}"
 
-        page = _replace_marker(page,'$.GoogleState.$', urllib.parse.quote(target + "&authmode=GOOGLE"))
+        if google_redirect or provider_picker:
+            try:
+                google_config = _get_google_oauth_config(_load_rpc_manager(args['APPID'], uvmContext))
+                custom_google = google_config["credentialMode"] == "CUSTOM"
+                client_id = google_config["clientId"] if custom_google else OAUTH_PROVIDERS["GOOGLE"]["platform"]
+                google_uri = google_template.replace('$.GoogleClientId.$', urllib.parse.quote(client_id, safe=''))
+                google_uri = google_uri.replace('$.GoogleState.$', urllib.parse.quote(target + "&authmode=GOOGLE"))
+                google_relay_uri = urllib.parse.quote(relay_uri, safe='') if custom_google else relay_uri
+                google_uri = google_uri.replace('$.AuthRelayUri.$', google_relay_uri)
+            except Exception:
+                if google_redirect:
+                    return _google_oauth_failure(req)
+                req.log_error("handler.py: Google authentication is temporarily unavailable.")
+                google_link = 'aria-disabled="true"'
+                google_text = "Google login is temporarily unavailable."
+            else:
+                if google_redirect:
+                    return google_uri
+                google_link = 'href="' + _html_escape(google_uri) + '"'
+                google_text = "Login with Google account"
+            page = _replace_marker(page, '$.GoogleAuthLink.$', google_link)
+            page = _replace_marker(page, '$.GoogleAuthText.$', google_text)
+
         page = _replace_marker(page,'$.MicrosoftState.$', urllib.parse.quote(target + "&authmode=MICROSOFT"))
 
-        page = _replace_marker(page,'$.AuthRelayUri.$', uvmContext.uriManager().getUri("https://auth-relay.edge.arista.com/callback.php"))
+        page = _replace_marker(page,'$.AuthRelayUri.$', relay_uri)
 
     # plug the values into the hidden form fields of the authentication page
     # page by doing  search and replace for each of the placeholder text tags.
@@ -476,6 +549,30 @@ def _generate_page(req,captureSettings,args,extra='',page=None,template_name=Non
 
     # return the login page we just created
     return(page)
+
+#-----------------------------------------------------------------------------
+def _get_google_oauth_config(capture_app):
+
+    config = capture_app.getGoogleOAuthConfig()
+    if isinstance(config, dict) and "map" in config and not config.keys() - {"map", "javaClass"}:
+        config = config["map"]
+    if (not isinstance(config, dict) or config.keys() - {"credentialMode", "clientId"}
+            or config.get("credentialMode") not in ("DEFAULT", "CUSTOM")):
+        raise ValueError("Invalid Google OAuth credential mode")
+    if config["credentialMode"] == "CUSTOM":
+        client_id = config.get("clientId")
+        if not isinstance(client_id, str) or not client_id.strip() or len(client_id) > 1024:
+            raise ValueError("Invalid Google OAuth client ID")
+    return config
+
+
+def _google_oauth_failure(req, reason=None):
+
+    req.log_error("handler.py: Google authentication could not be completed.")
+    message = "Google login could not be completed"
+    if isinstance(reason, str) and reason:
+        message += f": {reason}"
+    return _LOGIN_FAILURE_PAGE.format(_html_escape(message + ". Please try again or contact your administrator."))
 
 #-----------------------------------------------------------------------------
 # Pulls page arguments out of a URI and stores them in a list.
@@ -499,10 +596,11 @@ def _split_args(args):
 #-----------------------------------------------------------------------------
 # loads and returns the app RPC object needed for the authentication calls
 
-def _load_rpc_manager(appid=None):
+def _load_rpc_manager(appid=None, uvmContext=None):
 
     # first we get the uvm context
-    uvmContext = Uvm().getUvmContext()
+    if uvmContext is None:
+        uvmContext = Uvm().getUvmContext()
 
     # if no appid provided we lookup capture app by name
     # otherwise we use the appid passed to us
@@ -545,7 +643,7 @@ def _load_capture_settings(req,appid=None):
     except Exception as e:
         req.log_error("handler.py: Exception loading settings: %s" % str(e))
 
-    if (captureSettings == None):
+    if not isinstance(captureSettings, dict):
         req.log_error("handler.py: Unable to load capture settings for appid: %s" % str(appid))
         return None
     if (captureSettings.get('pageType') == None):

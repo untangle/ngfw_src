@@ -60,7 +60,10 @@ class UriAnalyzer():
         "http://osvdb.org/show/osvdb/",
         "http://technet.microsoft.com/en-us/security/bulletin/",
 
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id=365238258169-6k7k0ett96gv2c8392b9e1gd602i88sr.apps.googleusercontent.com&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=email&state=$.GoogleState.$",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=$.GoogleClientId.$&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=email&state=$.GoogleState.$",
+        "https://accounts.google.com/o/oauth2/v2/auth?",
+        "https://oauth2.googleapis.com/token",
+        "https://www.googleapis.com/oauth2/v2/userinfo",
         "https://www.facebook.com/v2.9/dialog/oauth?client_id=1840471182948119&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=email&state=$.FacebookState.$",
         "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=f8285e96-b240-4036-8ea5-f37cf6b981bb&redirect_uri=$.AuthRelayUri.$&response_type=code&scope=openid%20User.Read&state=$.MicrosoftState.$",
 
