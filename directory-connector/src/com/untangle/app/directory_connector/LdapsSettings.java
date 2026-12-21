@@ -79,6 +79,8 @@ final class LdapsSettings
         for (ActiveDirectoryServer server : candidate.getActiveDirectorySettings().getServers()) {
             recordPosition++;
             if (server == null) throw new IllegalArgumentException("Missing AD server");
+            // Empty editor input retains the encrypted credential; nonempty passwords stay verbatim.
+            if ("".equals(server.getSuperuserPass())) server.setSuperuserPass(null);
             String id = server.getRecordId();
             ActiveDirectoryServer old = existing.get(id);
             if (id == null) {
@@ -117,6 +119,28 @@ final class LdapsSettings
             }
         }
         return candidate;
+    }
+
+    /**
+     * Apply the settings boundary to an unsaved Test candidate without publishing or persisting it.
+     *
+     * @param input Candidate from the Directory Test RPC.
+     * @param previous Current AD settings, used to authorize existing record identities.
+     * @return An independent normalized server record.
+     */
+    static ActiveDirectoryServer normalizeForTest(ActiveDirectoryServer input, ActiveDirectorySettings previous)
+    {
+        DirectoryConnectorSettings candidate = new DirectoryConnectorSettings();
+        candidate.setVersion(DirectoryConnectorSettings.CURRENT_SETTINGS_VERSION);
+        candidate.setRadiusSettings(new RadiusSettings());
+        candidate.setGoogleSettings(new GoogleSettings());
+        ActiveDirectorySettings ad = new ActiveDirectorySettings();
+        ad.setServers(Collections.singletonList(input));
+        candidate.setActiveDirectorySettings(ad);
+        DirectoryConnectorSettings saved = new DirectoryConnectorSettings();
+        saved.setActiveDirectorySettings(previous);
+        return normalize(candidate, previous == null ? null : saved, false)
+            .getActiveDirectorySettings().getServers().get(0);
     }
 
     /**

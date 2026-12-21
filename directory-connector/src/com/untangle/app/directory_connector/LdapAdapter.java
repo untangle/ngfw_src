@@ -225,11 +225,24 @@ abstract class LdapAdapter
     public List<UserEntry> listAll()
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return listAll(service);
+        }
+    }
 
+    /**
+     * List users using the service context owned by the calling directory operation.
+     *
+     * @param service Operation's service context.
+     * @return Sorted user entries from all configured search bases.
+     * @throws ServiceUnavailableException If any required query fails.
+     */
+    List<UserEntry> listAll(ServiceContext service) throws ServiceUnavailableException
+    {
         try {
             List<Map<String, String[]>> list = queryAsSuperuser(getSearchBases(),
                                                                 getListAllUsersSearchString(),
-                                                                getUserEntrySearchControls());
+                                                                getUserEntrySearchControls(), service);
 
             List<UserEntry> ret = new ArrayList<>();
 
@@ -341,14 +354,28 @@ abstract class LdapAdapter
     public UserEntry getEntry( String uid )
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return getEntry(uid, service);
+        }
+    }
 
+    /**
+     * Look up a user within an existing service operation.
+     *
+     * @param uid Username to look up.
+     * @param service Operation's service context.
+     * @return First matching entry, or null.
+     * @throws ServiceUnavailableException If the lookup fails.
+     */
+    UserEntry getEntry(String uid, ServiceContext service) throws ServiceUnavailableException
+    {
         StringBuilder sb = new StringBuilder();
         sb.append("(&");
         sb.append(orStrings("objectClass=", getUserClassType()));
         sb.append("(").append(getUIDAttributeName()).append("=").append(uid).append(")");
         sb.append(")");
 
-        return getEntryWithSearchString(sb.toString());
+        return getEntryWithSearchString(sb.toString(), service);
     }
 
     /**
@@ -868,57 +895,101 @@ abstract class LdapAdapter
     }
 
     /**
-     * Perform the given query as a superuser.  This
-     * method will try "twice" to make sure it is not
-     * trying to reuse a dead connection.
+     * Query all search bases through one operation-owned service context.
      *
-     * @param searchBases the base of the search
-     * @param searchFilter the query string
-     * @param ctls the search controls
-     *
-     * @return all returned data
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
+     * @param searchBases Configured bases, in order.
+     * @param searchFilter LDAP filter.
+     * @param ctls Search controls.
+     * @param service Operation's service context.
+     * @return Complete query results.
+     * @throws NamingException If a required query fails.
      */
-    protected final List<Map<String, String[]>> queryAsSuperuser(List<String> searchBases, String searchFilter, SearchControls ctls)
-        throws NamingException, ServiceUnavailableException
+    protected final List<Map<String, String[]>> queryAsSuperuser(List<String> searchBases, String searchFilter,
+                                                               SearchControls ctls, ServiceContext service)
+        throws NamingException
     {
         List<Map<String, String[]>> results = new ArrayList<>();
 
         for( String searchBase : searchBases){
-            results.addAll(queryAsSuperuserImpl(searchBase, searchFilter, ctls, true));
+            results.addAll(queryAsSuperuser(searchBase, searchFilter, ctls, service));
         }
 
         return results;
     }
 
     /**
-     * Perform the given query as a superuser.  This
-     * method will try "twice" to make sure it is not
-     * trying to reuse a dead connection.
+     * Query a base without transferring ownership of the service context.
      *
-     * @param searchBase the base of the search
-     * @param searchFilter the query string
-     * @param ctls the search controls
-     *
-     * @return all returned data
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
+     * @param searchBase Search base.
+     * @param searchFilter LDAP filter.
+     * @param ctls Search controls.
+     * @param service Operation's service context, belonging to this adapter.
+     * @return Complete query results.
+     * @throws NamingException If the query fails after its existing single retry.
      */
-    protected final List<Map<String, String[]>> queryAsSuperuser(String searchBase, String searchFilter, SearchControls ctls)
-        throws NamingException, ServiceUnavailableException
+    protected final List<Map<String, String[]>> queryAsSuperuser(String searchBase, String searchFilter,
+                                                               SearchControls ctls, ServiceContext service)
+        throws NamingException
     {
-        List<Map<String, String[]>> results = new ArrayList<>();
-
-        results.addAll(queryAsSuperuserImpl(searchBase, searchFilter, ctls, true));
-
-        return results;
+        if (service.owner != this || service.closed) throw new ServiceUnavailableException("Invalid service context owner");
+        return service.query(searchBase, searchFilter, ctls);
     }
 
+    /**
+     * Create a lazy service-context owner bounded to one directory operation.
+     * End-user binds continue to create their own independent contexts.
+     *
+     * @return A context owner that the caller must close.
+     */
+    final ServiceContext openServiceContext() { return new ServiceContext(); }
+
+    /** Own one service context, replacing a failed connection once per query. */
+    final class ServiceContext implements AutoCloseable
+    {
+        private final LdapAdapter owner = LdapAdapter.this;
+        private DirContext context;
+        private boolean closed;
+
+        /** Create a lazy operation owner. */
+        private ServiceContext() { }
+
+        /**
+         * Run a query, retaining the existing one-retry behavior under this adapter's policy.
+         *
+         * @param base Search base.
+         * @param filter LDAP filter.
+         * @param controls Search controls.
+         * @return Complete results.
+         * @throws NamingException If context creation or the repeated query fails.
+         */
+        private List<Map<String, String[]>> query(String base, String filter, SearchControls controls) throws NamingException
+        {
+            for (int attempt = 0; ; attempt++) {
+                if (context == null) context = getSuperuserDirContext();
+                if (context == null) throw new ServiceUnavailableException("Unable to obtain context");
+                try {
+                    return LdapAdapter.this.query(base, filter, controls, context);
+                } catch (NamingException e) {
+                    closeContext(context);
+                    context = null;
+                    if (attempt == 1) throw convertToServiceUnavailableException(e);
+                } catch (RuntimeException e) {
+                    closeContext(context);
+                    context = null;
+                    throw e;
+                }
+            }
+        }
+
+        /** Close the owned context on success or failure, preventing reuse after the operation. */
+        @Override
+        public void close()
+        {
+            if (context != null) closeContext(context);
+            context = null;
+            closed = true;
+        }
+    }
 
     /**
      * Perform the given paginated query with DEFAULT_PAGE_SIZE as page size, and return the specified attributes.
@@ -963,6 +1034,8 @@ abstract class LdapAdapter
                 catch (LdapReferralException ex) {
                     // Logging this exception to trace level, not sure why this occurs at results.hasMore() at the end of the last page record. Continue to get next page
                     logger.trace(ex);
+                } finally {
+                    if (results != null) results.close();
                 }
 
                 cookie = getPaginationCookie(ctx);
@@ -972,7 +1045,6 @@ abstract class LdapAdapter
 
             } while (cookie != null);
 
-            ctx.close();
             return resultList;
         } catch (NamingException ex) {
             throw convertToServiceUnavailableException(ex);
@@ -1087,13 +1159,28 @@ abstract class LdapAdapter
     private UserEntry getEntryWithSearchString(String searchStr)
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return getEntryWithSearchString(searchStr, service);
+        }
+    }
 
+    /**
+     * Find the first user while retaining the caller's service context.
+     *
+     * @param searchStr LDAP filter.
+     * @param service Operation's service context.
+     * @return First matching user, or null.
+     * @throws ServiceUnavailableException If the query fails.
+     */
+    private UserEntry getEntryWithSearchString(String searchStr, ServiceContext service)
+        throws ServiceUnavailableException
+    {
         try {
 
             List<Map<String, String[]>> list =
                 queryAsSuperuser(getSearchBases(),
                                  searchStr,
-                                 getUserEntrySearchControls());
+                                 getUserEntrySearchControls(), service);
 
 
             if(list == null || list.size() == 0) {
@@ -1104,49 +1191,6 @@ abstract class LdapAdapter
         }
         catch(NamingException ex) {
             throw new ServiceUnavailableException(ex.toString());
-        }
-    }
-
-    /**
-     * Perform the superuser query, repeating again in case a dead
-     * connection was used.
-     *
-     * @param searchBase
-     *  Search base to use
-     * @param searchFilter
-     *  Filter to use in search.
-     * @param ctls
-     *  SearchControls object.
-     * @param tryAgain
-     *  If true, try to create again if fails.
-     * @return 
-     *  List of results in a map.
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
-     */
-    private List<Map<String, String[]>> queryAsSuperuserImpl( String searchBase, String searchFilter, SearchControls ctls, boolean tryAgain)
-        throws NamingException, ServiceUnavailableException
-    {
-        DirContext ctx = getSuperuserDirContext();
-        if( ctx == null ) {
-            throw new ServiceUnavailableException("Unable to obtain context");
-        }
-
-        try {
-            List<Map<String, String[]>> ret = query(searchBase, searchFilter, ctls, ctx);
-            returnSuperuserContext(ctx, false);
-            return ret;
-        }
-        catch(NamingException ex) {
-            returnSuperuserContext(ctx, true);
-            if(tryAgain) {
-                return queryAsSuperuserImpl(searchBase, searchFilter, ctls, false);
-            }
-            else {
-                throw convertToServiceUnavailableException(ex);
-            }
         }
     }
 
