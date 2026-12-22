@@ -182,7 +182,7 @@ public class LdapsTrustAnchor implements java.io.Serializable, JSONString
     /**
      * Derived information is returned separately and is never trusted as settings input.
      *
-     * @return Subject, issuer, validity timestamps, fingerprint, and enrollment kind.
+     * @return Subject, issuer, DNS/IP alternative names, validity timestamps, fingerprint, and enrollment kind.
      */
     public Map<String, String> describe()
     {
@@ -191,6 +191,17 @@ public class LdapsTrustAnchor implements java.io.Serializable, JSONString
         try {
             metadata.put("subject", certificate.getSubjectX500Principal().getName());
             metadata.put("issuer", certificate.getIssuerX500Principal().getName());
+            java.util.List<String> names = new java.util.ArrayList<>();
+            java.util.Collection<java.util.List<?>> alternatives = certificate.getSubjectAlternativeNames();
+            if (alternatives != null) {
+                for (java.util.List<?> alternative : alternatives) {
+                    if (alternative.size() >= 2 && (Integer.valueOf(2).equals(alternative.get(0)) ||
+                                                   Integer.valueOf(7).equals(alternative.get(0)))) {
+                        names.add(String.valueOf(alternative.get(1)));
+                    }
+                }
+            }
+            metadata.put("subjectAlternativeNames", String.join(", ", names));
             metadata.put("notBefore", certificate.getNotBefore().toInstant().toString());
             metadata.put("notAfter", certificate.getNotAfter().toInstant().toString());
             metadata.put("sha256", fingerprint(certificate.getEncoded()));

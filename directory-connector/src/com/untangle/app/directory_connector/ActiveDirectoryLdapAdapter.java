@@ -58,7 +58,19 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
      */
     public ActiveDirectoryLdapAdapter(ActiveDirectoryServer settings)
     {
-        this.settings = settings;
+        this(settings, null);
+    }
+
+    /**
+     * Construct an independent settings generation and its record-specific TLS policy.
+     *
+     * @param settings AD server settings.
+     * @param catalog Application public-root generation, optional for uploaded-only records.
+     */
+    ActiveDirectoryLdapAdapter(ActiveDirectoryServer settings, LdapsPublicRootCatalog catalog)
+    {
+        super(settings, catalog);
+        this.settings = org.apache.commons.lang3.SerializationUtils.clone(settings);
     }
 
     /**
@@ -251,11 +263,26 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
     public List<GroupEntry> listAllGroups( boolean fetchMembersOf )
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return listAllGroups(fetchMembersOf, service);
+        }
+    }
+
+    /**
+     * List groups across all bases within the caller's service operation.
+     *
+     * @param fetchMembersOf Whether to retrieve parent memberships.
+     * @param service Operation's service context.
+     * @return Complete group list in existing base and result order.
+     * @throws ServiceUnavailableException If any required query fails.
+     */
+    List<GroupEntry> listAllGroups(boolean fetchMembersOf, ServiceContext service) throws ServiceUnavailableException
+    {
         List<GroupEntry> groupEntryList = new ArrayList<>();
 
         for(String searchBase : getSearchBases()){
             try {
-                List<GroupEntry> ret = listAllGroups( fetchMembersOf, searchBase);
+                List<GroupEntry> ret = listAllGroups( fetchMembersOf, searchBase, service);
                 if(ret != null && !ret.isEmpty()) {
                     groupEntryList.addAll(ret);
                 }
@@ -280,11 +307,28 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
     public List<GroupEntry> listAllGroups( boolean fetchMembersOf, String searchBase )
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return listAllGroups(fetchMembersOf, searchBase, service);
+        }
+    }
+
+    /**
+     * List one base's groups using the caller's service context.
+     *
+     * @param fetchMembersOf Whether to retrieve parent memberships.
+     * @param searchBase Configured search base.
+     * @param service Operation's service context.
+     * @return Sorted groups.
+     * @throws ServiceUnavailableException If the query fails.
+     */
+    List<GroupEntry> listAllGroups(boolean fetchMembersOf, String searchBase, ServiceContext service)
+        throws ServiceUnavailableException
+    {
         try {
             List<Map<String, String[]>> list =
                 queryAsSuperuser(searchBase,
                                  getListAllGroupsSearchString(),
-                                 getGroupEntrySearchControls(fetchMembersOf));
+                                 getGroupEntrySearchControls(fetchMembersOf), service);
 
             List<GroupEntry> ret = new ArrayList<>();
 
@@ -320,12 +364,29 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
      */
     public GroupEntry getGroupEntry( String group, boolean fetchMembersOf ) throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return getGroupEntry(group, fetchMembersOf, service);
+        }
+    }
+
+    /**
+     * Resolve a group without opening a second service connection.
+     *
+     * @param group Group name.
+     * @param fetchMembersOf Whether to retrieve parent memberships.
+     * @param service Operation's service context.
+     * @return First group, or null.
+     * @throws ServiceUnavailableException If the lookup fails.
+     */
+    private GroupEntry getGroupEntry(String group, boolean fetchMembersOf, ServiceContext service)
+        throws ServiceUnavailableException
+    {
         StringBuilder sb = new StringBuilder();
         sb.append("(&");
         sb.append(joinCriteria("|","objectClass=", getGroupClassType()));
         sb.append("(").append("CN=").append(group).append(")");
         sb.append(")");
-        return getGroupEntryWithSearchString(sb.toString(), fetchMembersOf);
+        return getGroupEntryWithSearchString(sb.toString(), fetchMembersOf, service);
     }
         
     /**
@@ -337,8 +398,23 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
      */
     public List<GroupEntry> listUserGroups( String user ) throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return listUserGroups(user, service);
+        }
+    }
+
+    /**
+     * Resolve a user and memberships within one service operation.
+     *
+     * @param user Username.
+     * @param service Operation's service context.
+     * @return User's direct groups.
+     * @throws ServiceUnavailableException If the lookup fails.
+     */
+    private List<GroupEntry> listUserGroups(String user, ServiceContext service) throws ServiceUnavailableException
+    {
         /* First retrieve the user object */
-        UserEntry userEntry = getEntry(user);
+        UserEntry userEntry = getEntry(user, service);
         
         if ( userEntry == null ) {
             logger.debug( "Unable to query an user entry for the user: '" + user + "'" );
@@ -350,7 +426,7 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
             List<Map<String, String[]>> list =
                 queryAsSuperuser(getSearchBases(),
                                  getListGroupsSearchString(userEntry),
-                                 getGroupEntrySearchControls(false));
+                                 getGroupEntrySearchControls(false), service);
 
             List<GroupEntry> ret = new ArrayList<>();
 
@@ -382,61 +458,58 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
     @Override
     public List<UserEntry> listGroupUsers( String group ) throws ServiceUnavailableException
     {
-        List<UserEntry> users = new ArrayList<>();
-
-        for(String searchBase : getSearchBases()){
-            try{
-                List<UserEntry> ret = listGroupUsers(group, searchBase);
-                if(ret != null && !ret.isEmpty()) {
-                    users.addAll(ret);
-                }
-            }catch(ServiceUnavailableException ex){
-                throw new ServiceUnavailableException(ex.toString());
+        try (ServiceContext service = openServiceContext()) {
+            List<UserEntry> users = new ArrayList<>();
+            for (String searchBase : getSearchBases()) {
+                users.addAll(listGroupUsers(group, searchBase, service));
             }
+            return users;
         }
-        return users;
     }
 
     /**
-     * Get all of the users that belong to a group.
-     * @param group
-     *      Name of the group to query.
-     * @param searchBase
-     * @return A list of all of the users that belong to a group.
-     * @throws ServiceUnavailableException if unable to access server.
+     * List group members using the caller's service context for both group and user queries.
+     *
+     * @param group Group name.
+     * @param searchBase User search base.
+     * @param service Operation's service context.
+     * @return Members, including the existing primary-group selection.
+     * @throws ServiceUnavailableException If a required query fails.
      */
-    // @Override
-    public List<UserEntry> listGroupUsers( String group, String searchBase ) throws ServiceUnavailableException
+    List<UserEntry> listGroupUsers(String group, String searchBase, ServiceContext service) throws ServiceUnavailableException
     {
-        GroupEntry groupEntry = getGroupEntry(group,false);
-        if ( groupEntry == null ) {
-            logger.debug( "The group '" + group + "' doesn't exist.");
+        GroupEntry groupEntry = getGroupEntry(group, false, service);
+        if (groupEntry == null) {
+            logger.debug("The group '" + group + "' doesn't exist.");
             return new ArrayList<>();
         }
-
         try {
-            List<Map<String, String[]>> list =
-                queryAsSuperuser(searchBase,
-                                 getListUsersSearchString(groupEntry, getUserClassType()),
-                                 getUserEntrySearchControls());
-
-            List<UserEntry> ret = new ArrayList<>();
-
-            if(list == null || list.isEmpty()) {
-                return ret;
-            }
-
-            for(Map<String, String[]> map : list) {
+            List<Map<String, String[]>> list = queryAsSuperuser(searchBase,
+                getListUsersSearchString(groupEntry, getUserClassType()), getUserEntrySearchControls(), service);
+            List<UserEntry> users = new ArrayList<>();
+            for (Map<String, String[]> map : list) {
                 UserEntry entry = toUserEntry(map);
-                if(entry != null) {
-                    ret.add(entry);
-                }
+                if (entry != null) users.add(entry);
             }
-            return ret;
-        }
-        catch(NamingException ex) {
+            return users;
+        } catch (NamingException ex) {
             logger.warn("Exception listing entries", ex);
             throw new ServiceUnavailableException(ex.toString());
+        }
+    }
+
+    /**
+     * List members in one search base, owning the service connection for the operation.
+     *
+     * @param group Group name.
+     * @param searchBase User search base.
+     * @return Group members.
+     * @throws ServiceUnavailableException If a required query fails.
+     */
+    public List<UserEntry> listGroupUsers(String group, String searchBase) throws ServiceUnavailableException
+    {
+        try (ServiceContext service = openServiceContext()) {
+            return listGroupUsers(group, searchBase, service);
         }
     }
 
@@ -571,10 +644,11 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
      *      Search string.
      * @param fetchMembersOf
      *      true to fetch members of, false otherwise.
+     * @param service Operation's service context.
      * @return Return null if not found.  If more than one found (!), first is returned.
      * @throws ServiceUnavailableException if server unavailable
      */
-    private GroupEntry getGroupEntryWithSearchString(String searchStr, boolean fetchMembersOf)
+    private GroupEntry getGroupEntryWithSearchString(String searchStr, boolean fetchMembersOf, ServiceContext service)
         throws ServiceUnavailableException
     {
         try {
@@ -582,7 +656,7 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
             List<Map<String, String[]>> list =
                 queryAsSuperuser(getSearchBases(),
                                  searchStr,
-                                 getGroupEntrySearchControls(fetchMembersOf));
+                                 getGroupEntrySearchControls(fetchMembersOf), service);
 
 
             if(list == null || list.isEmpty()) {
@@ -687,41 +761,39 @@ class ActiveDirectoryLdapAdapter extends LdapAdapter
     private SearchResult queryFirstAsSuperuser(List<String> searchBases, String searchFilter)
         throws NamingException, ServiceUnavailableException
     {
-        SearchResult result = null;
-        DirContext ctx = null;
-        try {
-            ctx = checkoutSuperuserContext();
-        } catch (NamingException e) {
-            throw convertToServiceUnavailableException(e);
-        } catch (Exception e) {
-            throw new ServiceUnavailableException(e.getMessage());
-        }
-        if( ctx == null ) {
-            throw new ServiceUnavailableException("Unable to obtain context");
-        }
-
         for (int trynum = 0; trynum < 2; trynum++) {
+            DirContext ctx;
             try {
+                ctx = checkoutSuperuserContext();
+            } catch (NamingException ex) {
+                throw convertToServiceUnavailableException(ex);
+            } catch (Exception ex) {
+                throw new ServiceUnavailableException(ex.getMessage());
+            }
+            if (ctx == null) throw new ServiceUnavailableException("Unable to obtain context");
+            try {
+                SearchResult result = null;
                 // We specify CN for search controls so that it returns
                 // something but not everything.
                 SearchControls ctls = createSimpleSearchControls("cn");
                 ctls.setCountLimit(0);
-                for( String searchBase : searchBases ){
+                for (String searchBase : searchBases) {
                     NamingEnumeration<SearchResult> answer = ctx.search(searchBase, searchFilter, ctls);
-                    if (answer.hasMoreElements()){
-                        result = answer.next();
+                    try {
+                        if (answer.hasMore()) result = answer.next();
+                    } finally {
+                        answer.close();
                     }
                 }
-                returnSuperuserContext(ctx, false);
                 return result;
             } catch (NamingException ex) {
-                returnSuperuserContext(ctx, true);
-                if (trynum > 0)
-                    throw convertToServiceUnavailableException(ex);
+                if (trynum > 0) throw convertToServiceUnavailableException(ex);
+            } finally {
+                returnSuperuserContext(ctx, false);
             }
         }
         // Not reached, but the compiler doesn't unroll to be able to tell.
-        return result;
+        return null;
     }
 
 }

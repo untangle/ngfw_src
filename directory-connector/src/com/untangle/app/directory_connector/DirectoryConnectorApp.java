@@ -238,6 +238,26 @@ public class DirectoryConnectorApp extends AppBase implements com.untangle.uvm.a
     }
 
     /**
+     * Inspect an administrator-supplied public certificate without saving settings or opening a connection.
+     *
+     * @param kind CA or EXACT_SELF_SIGNED_SERVER enrollment kind.
+     * @param label Administrator's display label.
+     * @param input One PEM certificate or Base64 DER value.
+     * @return The canonical trust anchor and separately derived display metadata.
+     */
+    public java.util.Map<String, Object> inspectLdapsTrustAnchor(String kind, String label, String input)
+    {
+        LdapsTrustAnchor anchor = LdapsTrustAnchor.fromInput(kind, label, input);
+        java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("anchor", anchor);
+        result.put("details", anchor.describe());
+        return result;
+    }
+
+    /** @return The immutable public-root generation for internal adapter construction. */
+    LdapsPublicRootCatalog ldapsPublicRoots() { return publicRootCatalog; }
+
+    /**
      * Set directory connector settings.
      *
      * @param newSettings
