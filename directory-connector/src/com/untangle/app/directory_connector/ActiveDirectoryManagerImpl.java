@@ -8,6 +8,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.LinkedList;
 import java.util.Collections;
+import java.util.Objects;
 import org.apache.commons.lang3.StringUtils;
 
 import javax.naming.ServiceUnavailableException;
@@ -27,7 +28,7 @@ public class ActiveDirectoryManagerImpl
     /**
      * This is just a copy of the current settings being used
      */
-    private ActiveDirectorySettings currentSettings;
+    private volatile ActiveDirectorySettings currentSettings;
 
     /**
      * The app that owns this manager
@@ -37,7 +38,7 @@ public class ActiveDirectoryManagerImpl
     /**
      * List of LDAP adapters
      */
-    private LinkedList<ActiveDirectoryLdapAdapter> adAdapters = new LinkedList<>();
+    private volatile List<ActiveDirectoryLdapAdapter> adAdapters = new LinkedList<>();
 
     /**
      * Initialize AD manager
@@ -59,14 +60,14 @@ public class ActiveDirectoryManagerImpl
      *
      * @param settings  Active Directory settings.
      */
-    public void setSettings( ActiveDirectorySettings settings )
+    void setSettings( ActiveDirectorySettings settings )
     {
-        this.currentSettings = settings;
-
-        this.adAdapters.clear();
+        List<ActiveDirectoryLdapAdapter> adapters = new LinkedList<>();
         for(ActiveDirectoryServer adsSettings : settings.getServers()){
-            this.adAdapters.add( new ActiveDirectoryLdapAdapter( adsSettings ) );
+            adapters.add( new ActiveDirectoryLdapAdapter( adsSettings, app == null ? null : app.ldapsPublicRoots() ) );
         }
+        this.currentSettings = settings;
+        this.adAdapters = adapters;
     }
 
     /**
@@ -243,11 +244,13 @@ public class ActiveDirectoryManagerImpl
         JSONObject status = new JSONObject();
 
         int userCount = 0;
+        int groupCount = 0;
         ActiveDirectoryLdapAdapter tempAdAdapter = null;
         STATUS_RESULTS statusResult = STATUS_RESULTS.PASS;
         try {
             if (testServerSettings == null ){
                 statusResult = STATUS_RESULTS.FAIL_EMPTY_SETTINGS;
+                throw new IllegalArgumentException("Directory Test settings are required");
             }
             List<String> ouFilters = testServerSettings.getOUFilters();
             String ouFiltersString = "";
@@ -264,19 +267,34 @@ public class ActiveDirectoryManagerImpl
                         "domain='" + testServerSettings.getDomain() + "', " +
                         "ou_filters='" + ouFiltersString + "')");
 
-            tempAdAdapter = new ActiveDirectoryLdapAdapter(testServerSettings);
-            userCount = tempAdAdapter.listAll().size();
+            // Candidate tests cannot authorize a new connection with grandfathered Trust-All settings.
+            tempAdAdapter = getAdapterForTest(testServerSettings);
+            try (LdapAdapter.ServiceContext service = tempAdAdapter.openServiceContext()) {
+                userCount = tempAdAdapter.listAll(service).size();
+                groupCount = tempAdAdapter.listAllGroups(false, service).size();
+            }
             statusResult = userCount == 0 ? STATUS_RESULTS.WARN_QUERY_NO_USERS : STATUS_RESULTS.PASS;
         } catch (Exception e) {
+            if (testServerSettings != null && testServerSettings.getLDAPSecure() &&
+                LdapsValidationMode.PKI.name().equals(testServerSettings.getCertificateValidationMode()) &&
+                !LdapAdapter.ldapsValidationDisabled()) {
+                LdapsFailure failure = e instanceof IllegalArgumentException ?
+                    new LdapsFailure(LdapsFailure.Code.TRUST_INPUT) : LdapsFailure.classify(e);
+                e = failure.namingException();
+                try { status.put("errorCode", "LDAPS_" + failure.code().name()); }
+                catch (Exception ignored) { }
+            }
             logger.warn("Active Directory Test Failure", e);
             try{
-                if(e.toString().contains("DSID-03100238")){
+                if(e instanceof javax.naming.AuthenticationException){
+                    statusResult = STATUS_RESULTS.AUTH_QUERY_FAIL;
+                }else if(e.toString().contains("DSID-03100238")){
                     statusResult = STATUS_RESULTS.FAIL_QUERY_NONE;
                 }else if(e.toString().contains("DSID-0310082F")){
                     statusResult = STATUS_RESULTS.FAIL_QUERY_REFERRAL;
                 }else if(e.toString().contains("49 - 80090308")){
                     statusResult = STATUS_RESULTS.AUTH_QUERY_FAIL;
-                }else{
+                }else if(testServerSettings != null){
                     statusResult = STATUS_RESULTS.FAIL_QUERY;
                 }
                 status.put("extras", e.toString());
@@ -287,15 +305,63 @@ public class ActiveDirectoryManagerImpl
             try{
                 status.put("status", statusResult);
                 status.put("userCount", userCount);
+                // The test dialog joins this array even when validation fails before adapter creation.
+                status.put("searchBases", new JSONArray());
                 if(tempAdAdapter != null){
                     status.put("searchBases", tempAdAdapter.getSearchBases());
-                    status.put("groupCount", tempAdAdapter.listAllGroups(false).size());
+                    if (statusResult == STATUS_RESULTS.PASS || statusResult == STATUS_RESULTS.WARN_QUERY_NO_USERS) {
+                        status.put("groupCount", groupCount);
+                    }
                 }
             }catch(Exception je){
                 logger.warn("Unable to set status:", je);
             }
         }
         return status;
+    }
+
+    /**
+     * Test matching saved legacy endpoints, using a separate adapter for edited credentials.
+     * An empty editor password retains the saved password, including when the username changes.
+     * Other secure candidates must request PKI, never inherit Trust-All from a supplied ID.
+     *
+     * @param candidate Server settings supplied by the Test dialog.
+     * @return An adapter authorized for the candidate's endpoint and credentials.
+     * @throws ServiceUnavailableException If a secure candidate cannot use its requested trust mode.
+     */
+    private ActiveDirectoryLdapAdapter getAdapterForTest(ActiveDirectoryServer candidate)
+        throws ServiceUnavailableException
+    {
+        if (!candidate.getLDAPSecure() || LdapsValidationMode.PKI.name().equals(candidate.getCertificateValidationMode())) {
+            candidate = LdapsSettings.normalizeForTest(candidate, currentSettings);
+            return new ActiveDirectoryLdapAdapter(candidate, app == null ? null : app.ldapsPublicRoots());
+        }
+        if (LdapsValidationMode.LEGACY_INSECURE.name().equals(candidate.getCertificateValidationMode()) &&
+            candidate.getRecordId() != null) {
+            for (ActiveDirectoryLdapAdapter adapter : this.adAdapters) {
+                ActiveDirectoryServer saved = adapter.getSettings();
+                if (saved.getLDAPSecure() &&
+                    LdapsValidationMode.LEGACY_INSECURE.name().equals(saved.getCertificateValidationMode()) &&
+                    candidate.getRecordId().equals(saved.getRecordId()) &&
+                    Objects.equals(candidate.getLDAPHost(), saved.getLDAPHost()) &&
+                    candidate.getLDAPPort() == saved.getLDAPPort() &&
+                    Objects.equals(candidate.getDomain(), saved.getDomain()) &&
+                    Objects.equals(candidate.getEncrSupUserPass(), saved.getEncrSupUserPass()) &&
+                    candidate.getAzure() == saved.getAzure() &&
+                    candidate.getOUFilters().equals(saved.getOUFilters())) {
+                    if (Objects.equals(candidate.getSuperuser(), saved.getSuperuser()) &&
+                        StringUtils.isEmpty(candidate.getSuperuserPass())) return adapter;
+                    // Test edited credentials without changing or falling back to saved credentials.
+                    ActiveDirectoryServer testSettings = org.apache.commons.lang3.SerializationUtils.clone(saved);
+                    testSettings.setSuperuser(candidate.getSuperuser());
+                    if (StringUtils.isNotEmpty(candidate.getSuperuserPass())) {
+                        testSettings.setSuperuserPass(candidate.getSuperuserPass());
+                    }
+                    return new ActiveDirectoryLdapAdapter(testSettings);
+                }
+            }
+        }
+        throw new ServiceUnavailableException("Directory Test requires PKI certificate validation for new or changed LDAPS settings");
     }
 
     /**
@@ -307,6 +373,7 @@ public class ActiveDirectoryManagerImpl
      */
     public boolean authenticate( String username, String pwd )
     {
+        if (StringUtils.isEmpty(username) || StringUtils.isEmpty(pwd)) return false;
         String authUsername = username;
         String authDomain = null;
         if(username.contains("\\")){
@@ -320,7 +387,8 @@ public class ActiveDirectoryManagerImpl
             authDomain = domainUsername[1];
         }
 
-        boolean azure = false;
+        List<ActiveDirectoryLdapAdapter> candidates = new LinkedList<>();
+        boolean pkiEligible = false;
         //Check all the AD servers before failing the authentication. 
         //If any AD server is available, allow the authentication to pass.
         for(ActiveDirectoryLdapAdapter adAdapter : this.adAdapters){
@@ -330,8 +398,7 @@ public class ActiveDirectoryManagerImpl
             if(!adAdapter.getSettings().getEnabled()){
                 continue;
             }
-            azure = adAdapter.getSettings().getAzure();
-            if(!azure){
+            if(!adAdapter.getSettings().getAzure()){
                 /**
                  * Azure usernames can be in different domains, so don't do specific matching.
                  */
@@ -343,8 +410,17 @@ public class ActiveDirectoryManagerImpl
                 }
             }
 
+            candidates.add(adAdapter);
+            pkiEligible |= isPki(adAdapter);
+        }
+
+        // Eligibility depends on configuration, never reachability or a successful policy build.
+        // Consumers' stripped-username retries enter here again with the same rule.
+        for (ActiveDirectoryLdapAdapter adAdapter : candidates) {
+            if (pkiEligible && !isPki(adAdapter)) continue;
+
             try {
-                if(adAdapter.authenticate(azure ? username : authUsername, pwd)) {
+                if(adAdapter.authenticate(adAdapter.getSettings().getAzure() ? username : authUsername, pwd)) {
                     return true;
                 }
             } catch (ServiceUnavailableException x) {
@@ -353,6 +429,18 @@ public class ActiveDirectoryManagerImpl
         }
 
         return false;
+    }
+
+    /**
+     * Identify configured PKI records even when their policy or endpoint is unavailable.
+     *
+     * @param adapter Candidate adapter.
+     * @return Whether this record selects PKI LDAPS, independently of the recovery flag.
+     */
+    private boolean isPki(ActiveDirectoryLdapAdapter adapter)
+    {
+        return adapter.getSettings().getLDAPSecure() &&
+            LdapsValidationMode.PKI.name().equals(adapter.getSettings().getCertificateValidationMode());
     }
 
     /**

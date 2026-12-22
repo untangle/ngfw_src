@@ -3,6 +3,7 @@
  */
 package com.untangle.app.directory_connector;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -75,8 +76,53 @@ abstract class LdapAdapter
     private static final int DEFAULT_PAGE_SIZE = 1000;
     private static final String DN = "dn=";
     private TrustManager[] trustAllCerts = null;
+    private static final String LDAPS_VALIDATION_DISABLED_FLAG =
+        System.getProperty("uvm.conf.dir") + "/ldaps-validation-disabled-flag";
+    private static boolean observedTrustAllOverride;
 
-    private final Logger logger = LogManager.getLogger(LdapAdapter.class);
+    private static final Logger logger = LogManager.getLogger(LdapAdapter.class);
+    private final LdapsConnectionPolicy ldapsPolicy;
+    private final LdapsFailure policyFailure;
+
+    /**
+     * Build one immutable policy per adapter, retaining setup failures until connection time.
+     * A bad PKI source must not prevent unrelated adapters or the explicit recovery flag from working.
+     *
+     * @param settings Adapter settings generation.
+     * @param catalog Application public-root snapshot, possibly unavailable.
+     */
+    protected LdapAdapter(ActiveDirectoryServer settings, LdapsPublicRootCatalog catalog)
+    {
+        LdapsConnectionPolicy policy = null;
+        LdapsFailure failure = null;
+        if (settings.getLDAPSecure() && LdapsValidationMode.PKI.name().equals(settings.getCertificateValidationMode())) {
+            try { policy = new LdapsConnectionPolicy(settings, catalog); }
+            catch (LdapsFailure e) { failure = e; }
+        }
+        ldapsPolicy = policy;
+        policyFailure = failure;
+    }
+
+    /**
+     * Check the support flag on LDAPS connections and status requests, logging observed transitions.
+     * Creating or removing the flag takes effect without restarting UVM or rewriting settings.
+     *
+     * @return True while the explicit Trust-All support flag exists.
+     */
+    static synchronized boolean ldapsValidationDisabled()
+    {
+        boolean active = new File(LDAPS_VALIDATION_DISABLED_FLAG).exists();
+        if (active != observedTrustAllOverride) {
+            if (active) {
+                logger.warn("LDAPS validation BYPASS active: Directory Connector accepts arbitrary server certificates while {} exists",
+                            LDAPS_VALIDATION_DISABLED_FLAG);
+            } else {
+                logger.warn("LDAPS validation BYPASS inactive: new Directory Connector connections use their configured mode");
+            }
+            observedTrustAllOverride = active;
+        }
+        return active;
+    }
 
     /**
      * For subclasses to hold the settings.
@@ -179,11 +225,24 @@ abstract class LdapAdapter
     public List<UserEntry> listAll()
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return listAll(service);
+        }
+    }
 
+    /**
+     * List users using the service context owned by the calling directory operation.
+     *
+     * @param service Operation's service context.
+     * @return Sorted user entries from all configured search bases.
+     * @throws ServiceUnavailableException If any required query fails.
+     */
+    List<UserEntry> listAll(ServiceContext service) throws ServiceUnavailableException
+    {
         try {
             List<Map<String, String[]>> list = queryAsSuperuser(getSearchBases(),
                                                                 getListAllUsersSearchString(),
-                                                                getUserEntrySearchControls());
+                                                                getUserEntrySearchControls(), service);
 
             List<UserEntry> ret = new ArrayList<>();
 
@@ -201,6 +260,7 @@ abstract class LdapAdapter
             Collections.sort(ret);
             return ret;
         }catch(NamingException ex) {
+            if (ex instanceof ServiceUnavailableException) throw (ServiceUnavailableException) ex;
             throw new ServiceUnavailableException(ex.getMessage());
         }
     }
@@ -294,14 +354,28 @@ abstract class LdapAdapter
     public UserEntry getEntry( String uid )
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return getEntry(uid, service);
+        }
+    }
 
+    /**
+     * Look up a user within an existing service operation.
+     *
+     * @param uid Username to look up.
+     * @param service Operation's service context.
+     * @return First matching entry, or null.
+     * @throws ServiceUnavailableException If the lookup fails.
+     */
+    UserEntry getEntry(String uid, ServiceContext service) throws ServiceUnavailableException
+    {
         StringBuilder sb = new StringBuilder();
         sb.append("(&");
         sb.append(orStrings("objectClass=", getUserClassType()));
         sb.append("(").append(getUIDAttributeName()).append("=").append(uid).append(")");
         sb.append(")");
 
-        return getEntryWithSearchString(sb.toString());
+        return getEntryWithSearchString(sb.toString(), service);
     }
 
     /**
@@ -521,6 +595,16 @@ abstract class LdapAdapter
      */
     protected final NamingException convertToServiceUnavailableException(NamingException ex)
     {
+        LdapsFailure bounded = ex.getRootCause() instanceof LdapsFailure ? (LdapsFailure) ex.getRootCause() : null;
+        if (bounded == null && getSettings().getLDAPSecure() &&
+            LdapsValidationMode.PKI.name().equals(getSettings().getCertificateValidationMode()) && !ldapsValidationDisabled()) {
+            bounded = LdapsFailure.classify(ex);
+        }
+        if (bounded != null) {
+            ServiceUnavailableException unavailable = new ServiceUnavailableException(bounded.getMessage());
+            unavailable.setRootCause(bounded);
+            return unavailable;
+        }
         if(ex instanceof CommunicationException) {
             return new ServiceUnavailableException("Communication Failure: " + ex);
         }
@@ -648,71 +732,103 @@ abstract class LdapAdapter
     {
         SSLContext sslCtx = null;
         Hashtable<String, String> ldapEnv = new Hashtable<>(11);
+        boolean trustAllOverride = secure && ldapsValidationDisabled();
+        boolean pki = secure && LdapsValidationMode.PKI.name().equals(getSettings().getCertificateValidationMode()) && !trustAllOverride;
 
         if( secure ){
-            /**
-             * Override certificate authentication to allow any certificate.
-             * Yes, to be 100% security minded we should only allow specified certificates.
-             */
-            if(this.trustAllCerts == null){
-                this.trustAllCerts = new TrustManager[] {
-                    new X509TrustManager() {
-                        /**
-                         * Get accepted cert issuers.
-                         * @return
-                         *  Array of X509 certificates
-                         */
-                        public java.security.cert.X509Certificate[] getAcceptedIssuers() {
-                            return new X509Certificate[0];
-                        }
-                        /**
-                         * Verify that client has a trusted certificate
-                         *
-                         * @param certs
-                         *  Array of x509 certs
-                         * @param authType
-                         *  Ahthentication type
-                         */
-                        public void checkClientTrusted(
-                            java.security.cert.X509Certificate[] certs, String authType) {
-                        }
-                        /**
-                         * Verify that server has a trusted certificate
-                         *
-                         * @param certs
-                         *  Array of x509 certs
-                         * @param authType
-                         *  Ahthentication type
-                         */
-                        public void checkServerTrusted(
-                            java.security.cert.X509Certificate[] certs, String authType) {
-                        }
-                    }
-                };
+            // Only the explicitly selected legacy mode or support flag may use Trust-All.
+            String mode = getSettings().getCertificateValidationMode();
+            if (!LdapsValidationMode.LEGACY_INSECURE.name().equals(mode) &&
+                !LdapsValidationMode.PKI.name().equals(mode)) {
+                throw new LdapsFailure(LdapsFailure.Code.POLICY_UNAVAILABLE).namingException();
             }
-            try{
-                sslCtx = javax.net.ssl.SSLContext.getInstance("SSL");
-                sslCtx.init(null, this.trustAllCerts, null);
-
-                ldapEnv.put( "java.naming.ldap.factory.socket", LdapAdapterSocketFactory.class.getName() );
-                LdapAdapterSocketFactory.set( sslCtx.getSocketFactory() );
+            if (pki) {
+                if (policyFailure != null) throw policyFailure.namingException();
+                if (ldapsPolicy == null || !getSettings().getLDAPHost().equals(host) || ldapsPolicy.port() != port) {
+                    throw new LdapsFailure(LdapsFailure.Code.POLICY_UNAVAILABLE).namingException();
+                }
+                ldapEnv.put("java.naming.ldap.factory.socket", ValidatingLdapsSocketFactory.class.getName());
                 ldapEnv.put(Context.SECURITY_PROTOCOL, "ssl");
-            }catch( Exception e ){
-                logger.error(e);
+            } else {
+                /**
+                 * Override certificate authentication to allow any certificate.
+                 * Yes, to be 100% security minded we should only allow specified certificates.
+                 */
+                if(this.trustAllCerts == null){
+                    this.trustAllCerts = new TrustManager[] {
+                        new X509TrustManager() {
+                            /**
+                             * Get accepted cert issuers.
+                             * @return
+                             *  Array of X509 certificates
+                             */
+                            public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                                return new X509Certificate[0];
+                            }
+                            /**
+                             * Verify that client has a trusted certificate
+                             *
+                             * @param certs
+                             *  Array of x509 certs
+                             * @param authType
+                             *  Ahthentication type
+                             */
+                            public void checkClientTrusted(
+                                java.security.cert.X509Certificate[] certs, String authType) {
+                            }
+                            /**
+                             * Verify that server has a trusted certificate
+                             *
+                             * @param certs
+                             *  Array of x509 certs
+                             * @param authType
+                             *  Ahthentication type
+                             */
+                            public void checkServerTrusted(
+                                java.security.cert.X509Certificate[] certs, String authType) {
+                            }
+                        }
+                    };
+                }
+                try{
+                    sslCtx = javax.net.ssl.SSLContext.getInstance("SSL");
+                    sslCtx.init(null, this.trustAllCerts, null);
+
+                    ldapEnv.put( "java.naming.ldap.factory.socket", LdapAdapterSocketFactory.class.getName() );
+                    ldapEnv.put(Context.SECURITY_PROTOCOL, "ssl");
+                }catch( Exception e ){
+                    // TLS setup failure must never continue into JNDI's default socket path.
+                    LdapAdapterSocketFactory.remove();
+                    throw LdapsFailure.classify(e).namingException();
+                }
             }
         }
 
         ldapEnv.put(Context.INITIAL_CONTEXT_FACTORY, "com.sun.jndi.ldap.LdapCtxFactory");
         ldapEnv.put(Context.REFERRAL, "throw");
-        ldapEnv.put(Context.PROVIDER_URL,  "ldap" + ( secure ? "s" : "") + "://" + host + ":" + port);
+        String urlHost = host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+        ldapEnv.put(Context.PROVIDER_URL,  "ldap" + ( secure ? "s" : "") + "://" + urlHost + ":" + port);
         ldapEnv.put(Context.SECURITY_AUTHENTICATION, "simple");
         ldapEnv.put(Context.SECURITY_PRINCIPAL, dn);
         ldapEnv.put(Context.SECURITY_CREDENTIALS, pass);
-        ldapEnv.put("com.sun.jndi.ldap.connect.pool", "true");
+        // PKI and temporary Trust-All connections must not share pooled generations.
+        ldapEnv.put("com.sun.jndi.ldap.connect.pool", pki || trustAllOverride ? "false" : "true");
         ldapEnv.put("com.sun.jndi.ldap.connect.timeout", "30000");
         ldapEnv.put("com.sun.jndi.ldap.read.timeout", "30000");
 
-        return new InitialLdapContext(ldapEnv, null);
+        if (pki) {
+            try (ValidatingLdapsSocketFactory.Scope scope = ValidatingLdapsSocketFactory.use(ldapsPolicy)) {
+                return new InitialLdapContext(ldapEnv, null);
+            } catch (Exception e) {
+                throw LdapsFailure.classify(e).namingException();
+            }
+        }
+        try {
+            if (secure) LdapAdapterSocketFactory.set(sslCtx.getSocketFactory());
+            return new InitialLdapContext(ldapEnv, null);
+        } finally {
+            if (secure) LdapAdapterSocketFactory.remove();
+        }
     }
 
     /**
@@ -779,57 +895,101 @@ abstract class LdapAdapter
     }
 
     /**
-     * Perform the given query as a superuser.  This
-     * method will try "twice" to make sure it is not
-     * trying to reuse a dead connection.
+     * Query all search bases through one operation-owned service context.
      *
-     * @param searchBases the base of the search
-     * @param searchFilter the query string
-     * @param ctls the search controls
-     *
-     * @return all returned data
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
+     * @param searchBases Configured bases, in order.
+     * @param searchFilter LDAP filter.
+     * @param ctls Search controls.
+     * @param service Operation's service context.
+     * @return Complete query results.
+     * @throws NamingException If a required query fails.
      */
-    protected final List<Map<String, String[]>> queryAsSuperuser(List<String> searchBases, String searchFilter, SearchControls ctls)
-        throws NamingException, ServiceUnavailableException
+    protected final List<Map<String, String[]>> queryAsSuperuser(List<String> searchBases, String searchFilter,
+                                                               SearchControls ctls, ServiceContext service)
+        throws NamingException
     {
         List<Map<String, String[]>> results = new ArrayList<>();
 
         for( String searchBase : searchBases){
-            results.addAll(queryAsSuperuserImpl(searchBase, searchFilter, ctls, true));
+            results.addAll(queryAsSuperuser(searchBase, searchFilter, ctls, service));
         }
 
         return results;
     }
 
     /**
-     * Perform the given query as a superuser.  This
-     * method will try "twice" to make sure it is not
-     * trying to reuse a dead connection.
+     * Query a base without transferring ownership of the service context.
      *
-     * @param searchBase the base of the search
-     * @param searchFilter the query string
-     * @param ctls the search controls
-     *
-     * @return all returned data
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
+     * @param searchBase Search base.
+     * @param searchFilter LDAP filter.
+     * @param ctls Search controls.
+     * @param service Operation's service context, belonging to this adapter.
+     * @return Complete query results.
+     * @throws NamingException If the query fails after its existing single retry.
      */
-    protected final List<Map<String, String[]>> queryAsSuperuser(String searchBase, String searchFilter, SearchControls ctls)
-        throws NamingException, ServiceUnavailableException
+    protected final List<Map<String, String[]>> queryAsSuperuser(String searchBase, String searchFilter,
+                                                               SearchControls ctls, ServiceContext service)
+        throws NamingException
     {
-        List<Map<String, String[]>> results = new ArrayList<>();
-
-        results.addAll(queryAsSuperuserImpl(searchBase, searchFilter, ctls, true));
-
-        return results;
+        if (service.owner != this || service.closed) throw new ServiceUnavailableException("Invalid service context owner");
+        return service.query(searchBase, searchFilter, ctls);
     }
 
+    /**
+     * Create a lazy service-context owner bounded to one directory operation.
+     * End-user binds continue to create their own independent contexts.
+     *
+     * @return A context owner that the caller must close.
+     */
+    final ServiceContext openServiceContext() { return new ServiceContext(); }
+
+    /** Own one service context, replacing a failed connection once per query. */
+    final class ServiceContext implements AutoCloseable
+    {
+        private final LdapAdapter owner = LdapAdapter.this;
+        private DirContext context;
+        private boolean closed;
+
+        /** Create a lazy operation owner. */
+        private ServiceContext() { }
+
+        /**
+         * Run a query, retaining the existing one-retry behavior under this adapter's policy.
+         *
+         * @param base Search base.
+         * @param filter LDAP filter.
+         * @param controls Search controls.
+         * @return Complete results.
+         * @throws NamingException If context creation or the repeated query fails.
+         */
+        private List<Map<String, String[]>> query(String base, String filter, SearchControls controls) throws NamingException
+        {
+            for (int attempt = 0; ; attempt++) {
+                if (context == null) context = getSuperuserDirContext();
+                if (context == null) throw new ServiceUnavailableException("Unable to obtain context");
+                try {
+                    return LdapAdapter.this.query(base, filter, controls, context);
+                } catch (NamingException e) {
+                    closeContext(context);
+                    context = null;
+                    if (attempt == 1) throw convertToServiceUnavailableException(e);
+                } catch (RuntimeException e) {
+                    closeContext(context);
+                    context = null;
+                    throw e;
+                }
+            }
+        }
+
+        /** Close the owned context on success or failure, preventing reuse after the operation. */
+        @Override
+        public void close()
+        {
+            if (context != null) closeContext(context);
+            context = null;
+            closed = true;
+        }
+    }
 
     /**
      * Perform the given paginated query with DEFAULT_PAGE_SIZE as page size, and return the specified attributes.
@@ -874,6 +1034,8 @@ abstract class LdapAdapter
                 catch (LdapReferralException ex) {
                     // Logging this exception to trace level, not sure why this occurs at results.hasMore() at the end of the last page record. Continue to get next page
                     logger.trace(ex);
+                } finally {
+                    if (results != null) results.close();
                 }
 
                 cookie = getPaginationCookie(ctx);
@@ -883,7 +1045,6 @@ abstract class LdapAdapter
 
             } while (cookie != null);
 
-            ctx.close();
             return resultList;
         } catch (NamingException ex) {
             throw convertToServiceUnavailableException(ex);
@@ -998,13 +1159,28 @@ abstract class LdapAdapter
     private UserEntry getEntryWithSearchString(String searchStr)
         throws ServiceUnavailableException
     {
+        try (ServiceContext service = openServiceContext()) {
+            return getEntryWithSearchString(searchStr, service);
+        }
+    }
 
+    /**
+     * Find the first user while retaining the caller's service context.
+     *
+     * @param searchStr LDAP filter.
+     * @param service Operation's service context.
+     * @return First matching user, or null.
+     * @throws ServiceUnavailableException If the query fails.
+     */
+    private UserEntry getEntryWithSearchString(String searchStr, ServiceContext service)
+        throws ServiceUnavailableException
+    {
         try {
 
             List<Map<String, String[]>> list =
                 queryAsSuperuser(getSearchBases(),
                                  searchStr,
-                                 getUserEntrySearchControls());
+                                 getUserEntrySearchControls(), service);
 
 
             if(list == null || list.size() == 0) {
@@ -1015,49 +1191,6 @@ abstract class LdapAdapter
         }
         catch(NamingException ex) {
             throw new ServiceUnavailableException(ex.toString());
-        }
-    }
-
-    /**
-     * Perform the superuser query, repeating again in case a dead
-     * connection was used.
-     *
-     * @param searchBase
-     *  Search base to use
-     * @param searchFilter
-     *  Filter to use in search.
-     * @param ctls
-     *  SearchControls object.
-     * @param tryAgain
-     *  If true, try to create again if fails.
-     * @return 
-     *  List of results in a map.
-     * @throws ServiceUnavailableException
-     *  If cannot access server.
-     * @throws NamingException
-     *  A naming exception occurs.
-     */
-    private List<Map<String, String[]>> queryAsSuperuserImpl( String searchBase, String searchFilter, SearchControls ctls, boolean tryAgain)
-        throws NamingException, ServiceUnavailableException
-    {
-        DirContext ctx = getSuperuserDirContext();
-        if( ctx == null ) {
-            throw new ServiceUnavailableException("Unable to obtain context");
-        }
-
-        try {
-            List<Map<String, String[]>> ret = query(searchBase, searchFilter, ctls, ctx);
-            returnSuperuserContext(ctx, false);
-            return ret;
-        }
-        catch(NamingException ex) {
-            returnSuperuserContext(ctx, true);
-            if(tryAgain) {
-                return queryAsSuperuserImpl(searchBase, searchFilter, ctls, false);
-            }
-            else {
-                throw convertToServiceUnavailableException(ex);
-            }
         }
     }
 
